@@ -332,18 +332,54 @@ fn journal_perm_a_failure_is_told_of_what_it_is_below() {
     );
 }
 
+fn by_server(
+    slot: &Slot,
+    paths: &[PathBuf],
+    look: &dyn Fn() -> Option<Vec<crate::journal_undo::Found>>,
+    change: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let never = std::sync::atomic::AtomicBool::new(false);
+    noted_server(
+        slot,
+        (Op::Chown, false),
+        "prod",
+        paths,
+        &never,
+        look,
+        change,
+    )
+}
+
+/// Cancelled while hdir looks at what is there, before it sends the change.
+#[test]
+fn journal_perm_a_server_change_cancelled_before_it_began_did_nothing() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (slot, cancel) = (Slot::default(), AtomicBool::new(false));
+    let look = || {
+        cancel.store(true, Ordering::Relaxed);
+        None
+    };
+    let mut sent = false;
+    let what = (Op::Chmod, false);
+    let done = noted_server(&slot, what, "prod", &[p("a")], &cancel, &look, || {
+        sent = true;
+        Err(crate::session::cancelled_msg().into())
+    });
+    assert_eq!(done, Err(cancelled_before().to_string()));
+    assert!(!sent);
+    assert!(slot.lock().unwrap().is_none());
+}
+
 #[test]
 fn journal_perm_a_server_change_that_failed_outright_leaves_no_record() {
     let paths = [p("a")];
     let slot = Slot::default();
     let all = "chown: changing ownership of '/d/a': Operation not permitted";
-    let done = noted_server(&slot, Op::Chown, "prod", &paths, false, || Err(all.into()));
+    let done = by_server(&slot, &paths, &|| None, || Err(all.into()));
     assert!(done.is_err());
     assert!(slot.lock().unwrap().is_none());
     // lost on the way: how far it came is not known
-    let done = noted_server(&slot, Op::Chown, "prod", &paths, false, || {
-        Err("끊김".into())
-    });
+    let done = by_server(&slot, &paths, &|| None, || Err("끊김".into()));
     assert!(done.is_err());
     let left = slot.lock().unwrap().take().unwrap().entry;
     assert_eq!(left.items[0].result, PARTIAL);

@@ -28,6 +28,29 @@ fn journal_undo_server_asks_for_the_item_and_its_old_place_once() {
     assert!(wanted(&e).is_empty());
 }
 
+/// `stat` prints device numbers without a sign on every system, and FreeBSD
+/// has some of 64 bits.
+#[test]
+fn journal_undo_server_compares_large_device_numbers_as_they_are_printed() {
+    let dev = u64::MAX - 5;
+    let mut item = Item::new("d", None);
+    (item.dev, item.ino) = (Some(dev), Some(7));
+    for os in [RemoteOs::Bsd, RemoteOs::Linux] {
+        let at = Path::new("/srv/d");
+        let cmd = act_cmd(&os, Op::Mkdir, &item, at, at).unwrap();
+        let cmd = String::from_utf8(cmd).unwrap();
+        assert!(cmd.contains(&format!("= '{dev}:7' ]")), "{cmd}");
+        let line = match os {
+            RemoteOs::Bsd => format!("F 41ed {dev} 7 64 1 1 0 0 1 .\n"),
+            _ => format!("F 41ed {dev} 7 4096 1 1 0 0 1 .\n"),
+        };
+        let At::There { found, .. } = &remote_look::parse(line.as_bytes(), 1).unwrap()[0] else {
+            panic!("not there");
+        };
+        assert_eq!(found.id, Some((dev, 7)));
+    }
+}
+
 #[cfg(unix)]
 mod on_a_stand_in {
     use super::*;
@@ -251,6 +274,37 @@ mod on_a_stand_in {
         );
         assert_eq!(ran(&srv, &e).done.len(), 1);
         assert_eq!(mode(&srv.home.join("one/f")), 0o644);
+    }
+
+    /// The `stat` of Ubuntu 25.10 ends its message with the number.
+    #[test]
+    fn journal_undo_server_takes_the_words_of_the_rust_tools() {
+        let srv = server();
+        let stat = "if o=$(/usr/bin/stat \"$@\" 2>&1); then printf '%s\\n' \"$o\"; exit 0; fi\n\
+             printf '%s (os error 2)\\n' \"$o\" >&2; exit 1";
+        crate::testutil::server_program(&srv.home, "stat", stat);
+        fs::write(srv.home.join("new"), "1").unwrap();
+        let e = renamed(&srv.home, "old", "new");
+        assert_eq!(skips(&srv, &e), [None]);
+        assert_eq!(ran(&srv, &e).done.len(), 1);
+        assert_eq!(act(&srv, &e), Some(GONE));
+        assert_eq!(skips(&srv, &e), [Some(Why::Gone)]);
+    }
+
+    /// An old place that could not be looked at is not "taken".
+    #[test]
+    fn journal_undo_server_says_when_the_old_place_cannot_be_read() {
+        let srv = server();
+        let stat = "case \"$*\" in */old) echo 'stat: x: Input/output error' >&2; exit 1;; esac\n\
+             exec /usr/bin/stat \"$@\"";
+        crate::testutil::server_program(&srv.home, "stat", stat);
+        fs::write(srv.home.join("new"), "1").unwrap();
+        let e = renamed(&srv.home, "old", "new");
+        let got = skips(&srv, &e);
+        assert!(
+            matches!(&got[0], Some(Why::Unreadable(e)) if e.contains("Input/output")),
+            "{got:?}"
+        );
     }
 
     #[test]

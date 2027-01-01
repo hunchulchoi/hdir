@@ -267,27 +267,25 @@ pub fn noted(
     report
 }
 
-/// [`noted`] for a change on the server `host`.
-pub fn noted_server(
-    slot: &Slot,
-    op: Op,
-    host: &str,
-    paths: &[PathBuf],
-    recursive: bool,
-    change: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    noted_server_looked(slot, op, host, paths, recursive, &|| None, change)
+/// Why a change on a server was not begun: cancelled while it was looked at
+/// what is there.
+pub fn cancelled_before() -> &'static str {
+    crate::i18n::t(
+        "취소됨: 아무것도 바꾸지 않음",
+        "Cancelled: nothing was changed",
+    )
 }
 
-/// [`noted_server`] that looks at the items before and after the change with
-/// `look`, which gives all of `paths` in their order, or nothing. With both
-/// looks the record has each value, as [`noted`] has it here.
-pub fn noted_server_looked(
+/// [`noted`] for a change on the server `host`. `look` is asked before and
+/// after the change, and gives all of `paths` in their order, or nothing: with
+/// both looks the record has each value, as [`noted`] has it here. What
+/// `cancel` stops before the change is not begun ([`cancelled_before`]).
+pub fn noted_server(
     slot: &Slot,
-    op: Op,
+    (op, recursive): (Op, bool),
     host: &str,
     paths: &[PathBuf],
-    recursive: bool,
+    cancel: &std::sync::atomic::AtomicBool,
     look: &dyn Fn() -> Option<Vec<crate::journal_undo::Found>>,
     change: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
@@ -308,6 +306,10 @@ pub fn noted_server_looked(
             .collect::<Option<Vec<_>>>()
     };
     let before = seen();
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        put(slot, None);
+        return Err(cancelled_before().into());
+    }
     let done = change();
     match &done {
         Ok(()) => {

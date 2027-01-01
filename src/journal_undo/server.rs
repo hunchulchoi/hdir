@@ -12,7 +12,10 @@
 //! never given back. A script checks and acts by path: what another program
 //! does between its two commands is not seen. Links above an item are not
 //! looked at, unlike here: many servers have them (`current`), a rename stays
-//! in its folder, and the item is known by its device and inode.
+//! in its folder, and the item is known by its device and inode. A server is
+//! known by its name in hdir: where that leads to another machine by now, only
+//! the device, the inode and the time (of a change of permissions or the
+//! owner, the value) tell its items apart.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -112,11 +115,6 @@ pub fn disk(entry: &Entry, s: &RemoteSession, cancel: &AtomicBool) -> Result<Ser
 /// has.
 pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Option<Vec<u8>> {
     let (dev, ino) = item.dev.zip(item.ino)?;
-    // (as `stat` prints it: signed on BSD)
-    let dev = match os {
-        RemoteOs::Bsd => (dev as i64).to_string(),
-        _ => dev.to_string(),
-    };
     let id = format!("{dev}:{ino}");
     let path = remote_bytes(now.as_os_str());
     let old = remote_bytes(was.as_os_str());
@@ -127,8 +125,9 @@ pub fn act_cmd(os: &RemoteOs, op: Op, item: &Item, now: &Path, was: &Path) -> Op
         o.extend(sh_quote(p));
         o.extend_from_slice(
             format!(
-                " 2>&1) || {{ case $s in *'No such file or directory') exit {GONE};; esac; \
-                 printf '%s\\n' \"$s\" >&2; exit {UNREAD}; }}; set -- $s; "
+                " 2>&1) || {{ case $s in {}) exit {GONE};; esac; \
+                 printf '%s\\n' \"$s\" >&2; exit {UNREAD}; }}; set -- $s; ",
+                remote_look::NOT_THERE
             )
             .as_bytes(),
         );

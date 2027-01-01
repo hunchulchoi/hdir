@@ -47,13 +47,18 @@ pub fn stat_format(os: &RemoteOs) -> &'static str {
     }
 }
 
+/// How `stat` says in the C locale that something is not there, for `case`.
+/// (the tools written in Rust, as of Ubuntu 25.10, add the number)
+pub const NOT_THERE: &str =
+    "*'No such file or directory'|*'No such file or directory (os error 2)'";
+
 /// The script for `paths`, each with whether to tell if a folder is empty.
 pub fn script(os: &RemoteOs, paths: &[(&[u8], bool)]) -> Vec<u8> {
     // (`echo x` after the list: a name of newlines only is not lost, and a
     // list that failed does not say "x")
     let mut out = format!(
         "l() {{ s=$(LC_ALL=C {} -- \"$2\" 2>&1) || {{ case $s in \
-         *'No such file or directory') echo 'N .';; \
+         {NOT_THERE}) echo 'N .';; \
          *) printf 'E %s .\\n' \"$(printf '%s' \"${{s##*: }}\" | tr '\\n' ' ')\";; esac; return; }}; \
          x=-; if [ \"$1\" = e ] && [ -d \"$2\" ] && [ ! -L \"$2\" ]; then \
          if o=$(ls -A -- \"$2\" 2>/dev/null && echo x); then \
@@ -88,6 +93,14 @@ pub fn parse(out: &[u8], asked: usize) -> Result<Vec<At>, String> {
         .into_iter()
         .map(|line| one_line(line).ok_or_else(odd))
         .collect()
+}
+
+/// What [`script`] said of its one path, when that is there.
+pub fn found(out: &[u8]) -> Option<Found> {
+    match parse(out, 1).ok()?.pop()? {
+        At::There { found, .. } => Some(found),
+        _ => None,
+    }
 }
 
 fn one_line(line: &str) -> Option<At> {
@@ -186,11 +199,6 @@ pub fn all_there(s: &RemoteSession, paths: &[&Path], cancel: &AtomicBool) -> Opt
             _ => None,
         })
         .collect()
-}
-
-/// What `path` is, for the record of an operation that made it. Blocking.
-pub fn one(s: &RemoteSession, path: &Path) -> Option<Found> {
-    all_there(s, &[path], &AtomicBool::new(false))?.pop()
 }
 
 #[cfg(test)]

@@ -1310,12 +1310,14 @@ pub fn plan(
 /// another item of the same undo leaves is free (a swap, a chain), so this
 /// goes on until nothing changes.
 fn free_places(rows: &mut [Row], disk: &dyn Disk) {
-    let taken: Vec<bool> = rows
+    let taken: Vec<Option<Why>> = rows
         .iter()
-        .map(|r| {
-            r.skip.is_none()
-                && !matches!(disk.look(&r.was), Ok(None))
-                && !same_entry(disk, &r.now, &r.was)
+        .map(|r| match disk.look(&r.was) {
+            _ if r.skip.is_some() => None,
+            Ok(None) => None,
+            Ok(Some(_)) if same_entry(disk, &r.now, &r.was) => None,
+            Ok(Some(_)) => Some(Why::Taken),
+            Err(e) => Some(Why::Unreadable(e.to_string())),
         })
         .collect();
     loop {
@@ -1326,8 +1328,8 @@ fn free_places(rows: &mut [Row], disk: &dyn Disk) {
             .collect();
         let mut changed = false;
         for (row, taken) in rows.iter_mut().zip(&taken) {
-            if *taken && row.skip.is_none() && !leaving.contains(&row.was) {
-                row.skip = Some(Why::Taken);
+            if taken.is_some() && row.skip.is_none() && !leaving.contains(&row.was) {
+                row.skip.clone_from(taken);
                 changed = true;
             }
         }

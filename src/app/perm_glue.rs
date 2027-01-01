@@ -191,12 +191,12 @@ impl App {
                 let (ko, en) = ("실행 권한 전환", "Execute toggle");
                 match remote {
                     Some(sess) => server_perm_end(
-                        crate::perm_journal::noted_server_looked(
+                        crate::perm_journal::noted_server(
                             &noted,
-                            crate::journal::Op::Chmod,
+                            (crate::journal::Op::Chmod, false),
                             &sess.name,
                             &paths,
-                            false,
+                            &cancel,
                             &|| crate::perm_journal::look_server(&sess, &paths, journaled, &cancel),
                             || crate::remote_ops::toggle_exec(&sess, &paths, &cancel),
                         ),

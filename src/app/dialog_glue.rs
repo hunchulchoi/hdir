@@ -627,8 +627,7 @@ impl App {
                             session,
                         },
                         move || {
-                            let made = remote_ops::mkdir(&sess, &p, &n);
-                            BgResult::RemoteMkdir(seen_there(&sess, journaled, made))
+                            BgResult::RemoteMkdir(remote_ops::mkdir_seen(&sess, &p, &n, journaled))
                         },
                     ));
                     self.status = Some(crate::i18n::t("폴더 생성 중…", "Creating folder…").into());
@@ -663,10 +662,7 @@ impl App {
                     },
                     move || {
                         BgResult::NewFile(match sess {
-                            Some(s) => {
-                                let made = remote_ops::new_file(&s, &p, &n);
-                                seen_there(&s, journaled, made)
-                            }
+                            Some(s) => remote_ops::new_file_seen(&s, &p, &n, journaled),
                             None => fs_ops::make_file(&p, &n)
                                 .map(|path| (path, None))
                                 .map_err(|e| e.to_string()),
@@ -697,8 +693,9 @@ impl App {
                             session,
                         },
                         move || {
-                            let made = remote_ops::rename(&sess, &f, &n);
-                            BgResult::RemoteRename(seen_there(&sess, journaled, made))
+                            BgResult::RemoteRename(remote_ops::rename_seen(
+                                &sess, &f, &n, journaled,
+                            ))
                         },
                     ));
                     self.status = Some(crate::i18n::t("이름 변경 중…", "Renaming…").into());
@@ -839,12 +836,12 @@ impl App {
                     what,
                     move |cancel| match remote {
                         Some(sess) => server_perm_end(
-                            crate::perm_journal::noted_server_looked(
+                            crate::perm_journal::noted_server(
                                 &noted,
-                                crate::journal::Op::Chmod,
+                                (crate::journal::Op::Chmod, rec),
                                 &sess.name,
                                 &paths,
-                                rec,
+                                &cancel,
                                 &|| {
                                     crate::perm_journal::look_server(
                                         &sess, &paths, journaled, &cancel,
@@ -900,12 +897,12 @@ impl App {
                     what,
                     move |cancel| match remote {
                         Some(sess) => server_perm_end(
-                            crate::perm_journal::noted_server_looked(
+                            crate::perm_journal::noted_server(
                                 &noted,
-                                crate::journal::Op::Chown,
+                                (crate::journal::Op::Chown, rec),
                                 &sess.name,
                                 &paths,
-                                rec,
+                                &cancel,
                                 &|| {
                                     crate::perm_journal::look_server(
                                         &sess, &paths, journaled, &cancel,

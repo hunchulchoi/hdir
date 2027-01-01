@@ -551,7 +551,7 @@ pub fn windows_argv(t: &SshTarget, command: &str) -> Vec<OsString> {
     v
 }
 
-fn cat(parts: &[&[u8]]) -> Vec<u8> {
+pub(crate) fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
 
@@ -768,21 +768,23 @@ pub const RENAME_EXISTS: i32 = 17;
 /// Rename without replacing. The target is checked in the same remote command
 /// as the move, and `mv -n` refuses to clobber a target that appears between
 /// the check and the move. This is as close to an atomic no-replace rename as
-/// plain POSIX tools get: there is still a tiny race window (and `mv -n` may
-/// exit 0 without moving when it loses that race), unlike the local
-/// `renameat2`/`link` based rename.
+/// plain POSIX tools get: there is still a tiny race window, unlike the local
+/// `renameat2`/`link` based rename. Many an `mv -n` exits 0 without moving
+/// when it loses that race: an item that is still there was not renamed.
 pub fn rename_cmd(from: &[u8], to: &[u8]) -> Vec<u8> {
-    let q = sh_quote(to);
+    let there = |p: &[u8]| {
+        let q = sh_quote(p);
+        let exit = format!(" ]; then exit {RENAME_EXISTS}; fi");
+        cat(&[b"if [ -e ", &q, b" ] || [ -L ", &q, exit.as_bytes()])
+    };
     cat(&[
-        b"if [ -e ",
-        &q,
-        b" ] || [ -L ",
-        &q,
-        format!(" ]; then exit {RENAME_EXISTS}; fi; ").as_bytes(),
-        b"mv -n -- ",
+        &there(to),
+        b"; mv -n -- ",
         &sh_quote(from),
         b" ",
-        &q,
+        &sh_quote(to),
+        b" || exit $?; ",
+        &there(from),
     ])
 }
 
@@ -2699,11 +2701,12 @@ f\t1\t1.0\t644\tf\t\0zz\t1\t1.0\t644\tf\tn\0\0f\t2\t2.0\t600\tf\tok2\0f\t1\t1.0\
         assert_eq!(
             s(rename_cmd(b"/d/a b", b"/d/it's")),
             "if [ -e '/d/it'\\''s' ] || [ -L '/d/it'\\''s' ]; then exit 17; fi; \
-             mv -n -- '/d/a b' '/d/it'\\''s'"
+             mv -n -- '/d/a b' '/d/it'\\''s' || exit $?; \
+             if [ -e '/d/a b' ] || [ -L '/d/a b' ]; then exit 17; fi"
         );
         // leading dash and newline stay inside the quotes
         let c = s(rename_cmd(b"/d/-a", b"/d/b\nc"));
-        assert!(c.ends_with("mv -n -- '/d/-a' '/d/b\nc'"), "{c}");
+        assert!(c.contains("mv -n -- '/d/-a' '/d/b\nc' || exit $?; "), "{c}");
         assert_eq!(RENAME_EXISTS, 17);
     }
 
