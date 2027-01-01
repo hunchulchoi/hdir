@@ -316,10 +316,18 @@ shift; exec sh -c \"$*\"";
         put(e.at("server/www/two"), "old");
         std::fs::hard_link(e.at("server/www/two"), e.at("server/www/TWO")).ok();
         let one_name = e.at("server/www/LOGO.PNG").exists();
+        // a link is compared itself, not what it leads to
+        symlink("nowhere", e.at("here/dist/dead")).unwrap();
+        symlink("other", e.at("server/www/DEAD")).unwrap();
+        if !one_name {
+            put(e.at("here/dist/real"), "sent now");
+            put(e.at("server/www/real"), "old");
+            symlink("real", e.at("server/www/REAL")).unwrap();
+        }
         let c = e.count(&e.step(true)).unwrap();
         let mut want = vec!["gone"];
         if !one_name {
-            want.extend(["Logo.png", "한글/X"]);
+            want.extend(["Logo.png", "한글/X", "DEAD", "REAL"]);
         }
         assert_eq!(
             sorted(names(&c.gone)),
@@ -335,8 +343,61 @@ shift; exec sh -c \"$*\"";
             let text = std::fs::read_to_string(e.at("server/www").join(sent));
             assert_eq!(text.unwrap(), "sent now", "{sent}");
         }
+        let link = std::fs::read_link(e.at("server/www/dead")).unwrap();
+        assert_eq!(link, Path::new("nowhere"));
         assert!(!e.at("server/www/gone").exists());
         assert_eq!(e.at("server/www/Logo.png").exists(), one_name);
+    }
+
+    /// Neither a link that leads nowhere nor an empty folder is taken for
+    /// deleted when the server refuses it.
+    #[test]
+    fn what_the_server_refuses_to_delete_is_not_told_as_deleted() {
+        let Some(e) = env() else { return };
+        let shut = e.at("server/www/shut");
+        let mode = |m| std::fs::set_permissions(&shut, PermissionsExt::from_mode(m)).unwrap();
+        std::fs::create_dir_all(shut.join("empty")).unwrap();
+        symlink("nowhere", shut.join("dead")).unwrap();
+        for first in ["shut/dead", "shut/empty/"] {
+            mode(0o555);
+            let (went, lines) = e.go(&e.step(true), &["shut/", "shut/dead", "shut/empty/"]);
+            mode(0o755);
+            assert!(matches!(went, Went::Failed(_)), "{first}: {went:?}");
+            assert!(!lines.iter().any(|l| l.starts_with("- ")), "{lines:?}");
+            let at = e.at("server/www").join(first);
+            assert!(at.symlink_metadata().is_ok(), "{first}");
+            let _ = std::fs::remove_file(shut.join("dead"));
+        }
+    }
+
+    /// Someone else makes the file anew right after it was deleted.
+    #[test]
+    fn what_is_there_again_is_left() {
+        let Some(mut e) = env() else { return };
+        put(e.at("server/www/one"), "x");
+        put(e.at("server/www/two"), "x");
+        let (home, one) = (e.at("server"), e.at("server/www/one"));
+        let cmd = crate::testutil::FakeCmd::new(move |a| {
+            let sh = crate::testutil::LocalSh { home: home.clone() };
+            let a: Vec<OsString> = a.iter().map(OsString::from).collect();
+            let text = crate::testutil::unwrap_login(&a.last().unwrap().to_string_lossy());
+            if !text.contains("rm -f") {
+                return crate::session::Cmd::run(&sh, &a);
+            }
+            let again = format!("|| r=1; echo new > '{}';", one.display());
+            let text = text.replace("|| r=1;", &again);
+            let out = Command::new("sh").arg("-c").arg(text).output().unwrap();
+            crate::session::CmdOutput {
+                code: out.status.code(),
+                stdout: out.stdout,
+                stderr: out.stderr,
+            }
+        });
+        e.hands.session = crate::testutil::session(cmd);
+        let (went, lines) = e.go(&e.step(true), &["one", "two"]);
+        assert_eq!(went, Went::Left(vec![b"one".to_vec()]), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "- two"), "{lines:?}");
+        assert_eq!(e.there(), ["a", "one", "sub/", "sub/b"]);
     }
 
     /// Ended while it deletes: what the server said by then is told.
@@ -354,7 +415,14 @@ shift; exec sh -c \"$*\"";
             }
         });
         e.hands.session = crate::testutil::session(cmd);
-        let (said, end) = done_there(Path::new("/srv/x/www"), &[b"one"], "", &e.hands, &cancel);
+        let nothing = Work { all: "", each: "" };
+        let (said, end) = done_there(
+            Path::new("/srv/x/www"),
+            &[b"one"],
+            &nothing,
+            &e.hands,
+            &cancel,
+        );
         assert_eq!(said, [b"-./one"]);
         assert_eq!(end, Err(crate::session::cancelled_msg().into()));
     }
@@ -443,10 +511,19 @@ shift; exec sh -c \"$*\"";
         assert!(!e.at("server/hacked").exists() && !e.at("server/www/hacked").exists());
     }
 
-    /// More names than one command holds.
+    /// More names than one command holds; also, ended on the way, only what
+    /// the last command did is not known.
     #[test]
     fn many_are_deleted_in_several_commands() {
-        let Some(e) = env() else { return };
+        let Some(mut e) = env() else { return };
+        let sh = crate::testutil::LocalSh {
+            home: e.at("server"),
+        };
+        let cmd = crate::testutil::FakeCmd::new(move |a| {
+            let a: Vec<OsString> = a.iter().map(OsString::from).collect();
+            crate::session::Cmd::run(&sh, &a)
+        });
+        e.hands.session = crate::testutil::session(Arc::clone(&cmd));
         let long = "n".repeat(200);
         for i in 0..900 {
             put(e.at("server/www").join(format!("d{}/{long}{i}", i % 7)), "");
@@ -457,6 +534,13 @@ shift; exec sh -c \"$*\"";
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
         assert_eq!(e.go(&e.step(true), &known).0, Went::Done);
         assert_eq!(e.there(), ["a", "sub/", "sub/b"]);
+        let cmds = cmd.remote_cmds().into_iter();
+        let cmds = cmds.map(|c| crate::testutil::unwrap_login(&c));
+        let sizes: Vec<usize> = (cmds.filter(|c| c.contains("rm -f")))
+            .map(|c| c.matches("'./").count())
+            .collect();
+        assert_eq!(sizes.iter().sum::<usize>(), 900, "{sizes:?}");
+        assert!(sizes.iter().all(|n| *n <= AT_ONCE), "{sizes:?}");
     }
 
     /// What the system leaves in a folder is no build.

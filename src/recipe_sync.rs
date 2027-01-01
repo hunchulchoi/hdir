@@ -17,6 +17,10 @@ use crate::session::{SessionError, cancelled_msg};
 /// More than this is not deleted in one go.
 pub const MOST: usize = 20_000;
 
+/// So many are deleted by one command: when it is ended on the way, what it
+/// did is not known.
+const AT_ONCE: usize = 200;
+
 /// How many of the new and changed ones are named.
 const FEW: usize = 5;
 
@@ -215,22 +219,32 @@ fn there(out: &[u8]) -> Option<There> {
     })
 }
 
-/// `work` done in `folder` of the server for each `$n` of `names` (two with a
-/// NUL between them come one after the other, `$a` is empty at first); a dot at
-/// the end of what it prints says that it got there.
-fn for_each(folder: &[u8], names: &[&[u8]], work: &str) -> Vec<u8> {
+/// What is done in a folder of the server with names: `all` once with them as
+/// `"$@"`, then `each` for every `$n`. `$a` is empty and `$r` 0 at first; with
+/// another `$r` at the end it has failed.
+struct Work {
+    all: &'static str,
+    each: &'static str,
+}
+
+/// The command for `work` in `folder` (two names with a NUL between them come
+/// one after the other); a dot at the end of what it prints says that it got
+/// there.
+fn for_each(folder: &[u8], names: &[&[u8]], work: &Work) -> Vec<u8> {
     let mut s = b"cd ".to_vec();
     s.extend_from_slice(&sh_quote(folder));
-    s.extend_from_slice(b" || exit 1; a=; for n in");
+    s.extend_from_slice(b" || exit 1; a=; r=0; set --");
     for name in names.iter().flat_map(|n| n.split(|b| *b == 0)) {
         s.push(b' ');
         // (no name is an option, nor a link that is followed)
         let name = name.strip_suffix(b"/").unwrap_or(name);
         s.extend_from_slice(&sh_quote(&[b"./", name].concat()));
     }
-    s.extend_from_slice(b"; do ");
-    s.extend_from_slice(work.as_bytes());
-    s.extend_from_slice(b" done; printf '.\\0'");
+    s.extend_from_slice(b"; ");
+    s.extend_from_slice(work.all.as_bytes());
+    s.extend_from_slice(b" for n in \"$@\"; do ");
+    s.extend_from_slice(work.each.as_bytes());
+    s.extend_from_slice(b" done; [ \"$r\" = 0 ] || exit 1; printf '.\\0'");
     s
 }
 
@@ -239,7 +253,7 @@ fn for_each(folder: &[u8], names: &[&[u8]], work: &str) -> Vec<u8> {
 fn done_there(
     to: &Path,
     names: &[&[u8]],
-    work: &str,
+    work: &Work,
     hands: &Hands,
     cancel: &AtomicBool,
 ) -> (Vec<Vec<u8>>, Result<(), String>) {
@@ -298,8 +312,15 @@ fn same(
     hands: &Hands,
     cancel: &AtomicBool,
 ) -> Result<HashSet<Vec<u8>>, No> {
-    const WORK: &str = "if [ -z \"$a\" ]; then a=$n; continue; fi; \
-[ ! \"$a\" -ef \"$n\" ] || printf '%s\\0' \"$a\"; a=;";
+    // (`-ef` follows links; when it is not known to this shell, it stays)
+    const WORK: Work = Work {
+        all: "",
+        each: "if [ -z \"$a\" ]; then a=$n; continue; fi; \
+i() { ls -di \"$1\" | sed 's/^ *//; s/ .*//; q'; }; \
+if [ -L \"$a\" ] && [ -L \"$n\" ]; then [ \"$(i \"$a\")\" != \"$(i \"$n\")\" ]; \
+elif [ -L \"$a\" ] || [ -L \"$n\" ]; then :; else [ ! \"$a\" -ef \"$n\" ]; fi \
+|| printf '%s\\0' \"$a\"; a=;",
+    };
     let mut by_fold: HashMap<String, Vec<&[u8]>> = HashMap::new();
     for name in gone {
         by_fold.entry(folded(name)).or_default().push(name);
@@ -334,7 +355,7 @@ fn same(
         }
     }
     let pairs: Vec<&[u8]> = pairs.iter().map(Vec::as_slice).collect();
-    let (said, end) = done_there(&r.to, &pairs, WORK, hands, cancel);
+    let (said, end) = done_there(&r.to, &pairs, &WORK, hands, cancel);
     end.map_err(No::There)?;
     let name = |n: &Vec<u8>| n.strip_prefix(b"./").map(<[u8]>::to_vec);
     Ok(said.iter().filter_map(name).collect())
@@ -347,11 +368,14 @@ fn replaced(
     hands: &Hands,
     cancel: &AtomicBool,
 ) -> Result<Vec<Vec<u8>>, No> {
-    const WORK: &str = "if [ -L \"$n\" ]; then k=l; elif [ -d \"$n\" ]; then k=d; \
-elif [ -e \"$n\" ]; then k=f; else continue; fi; printf '%s%s\\0' \"$k\" \"$n\";";
+    const WORK: Work = Work {
+        all: "",
+        each: "if [ -L \"$n\" ]; then k=l; elif [ -d \"$n\" ]; then k=d; \
+elif [ -e \"$n\" ]; then k=f; else continue; fi; printf '%s%s\\0' \"$k\" \"$n\";",
+    };
     let folders: HashSet<&[u8]> = new.iter().filter_map(|n| n.strip_suffix(b"/")).collect();
     let mut all = Vec::new();
-    let (said, end) = done_there(to, &tops(new), WORK, hands, cancel);
+    let (said, end) = done_there(to, &tops(new), &WORK, hands, cancel);
     end.map_err(No::There)?;
     for said in said {
         let (kind, name) = match &said[..] {
@@ -612,39 +636,49 @@ fn delete(
     cancel: &AtomicBool,
     out: &Output,
 ) -> Result<Vec<Vec<u8>>, String> {
-    // each prints what it deleted; `=`: it stays
-    const FILE: &str = "[ -e \"$n\" ] || [ -L \"$n\" ] || continue; \
-rm -f \"$n\" || exit 1; printf '%s\\0' \"-$n\";";
-    const FOLDER: &str = "[ -d \"$n\" ] || continue; \
-if [ -n \"$(ls -A \"$n\")\" ]; then k==; else rmdir \"$n\" || exit 1; k=-; fi; \
-printf '%s\\0' \"$k$n\";";
+    // each prints what is gone; `+`: it is there again, `=`: not empty
+    const FILE: Work = Work {
+        all: "rm -f \"$@\" || r=1;",
+        each: "if [ ! -e \"$n\" ] && [ ! -L \"$n\" ]; then printf '%s\\0' \"-$n\"; \
+elif [ \"$r\" = 0 ]; then printf '%s\\0' \"+$n\"; fi;",
+    };
+    const FOLDER: Work = Work {
+        all: "rmdir \"$@\" 2>/dev/null;",
+        each: "if [ ! -e \"$n\" ] && [ ! -L \"$n\" ]; then k=-; \
+elif [ ! -d \"$n\" ] || [ -n \"$(ls -A \"$n\")\" ]; then k==; \
+elif rmdir \"$n\"; then k=-; else r=1; continue; fi; printf '%s\\0' \"$k$n\";",
+    };
     // (the folder that was sent may have changed since the first count)
     let now = counted(r, true, hands, cancel).map_err(No::why)?;
     let tell = |sign: &str, name: &[u8], why: &str| {
         let name = String::from_utf8_lossy(name).replace(['\n', '\r'], "?");
         out.push(format!("{sign} {name}{why}").as_bytes());
     };
-    let (gone, kept): (Vec<&[u8]>, Vec<&[u8]>) =
-        (now.gone.iter().map(Vec::as_slice)).partition(|g| known.contains(g));
+    let (gone, mut kept): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+        (now.gone.into_iter()).partition(|g| known.contains(&g[..]));
     let (mut folders, files): (Vec<&[u8]>, Vec<&[u8]>) =
-        gone.into_iter().partition(|g| g.ends_with(b"/"));
+        (gone.iter().map(Vec::as_slice)).partition(|g| g.ends_with(b"/"));
     // (what is in a folder has the longer name)
     folders.sort_by_key(|f| std::cmp::Reverse(f.len()));
     let mut full = Vec::new();
     let (all, mut done) = (files.len() + folders.len(), 0);
-    for (names, work) in [(files, FILE), (folders, FOLDER)] {
-        let (said, end) = done_there(&r.to, &names, work, hands, cancel);
+    let files = files.chunks(AT_ONCE).map(|some| (some, &FILE));
+    let folders = folders.chunks(AT_ONCE).map(|some| (some, &FOLDER));
+    for (names, work) in files.chain(folders) {
+        let (said, end) = done_there(&r.to, names, work, hands, cancel);
         for name in &said {
-            if let Some(name) = name.strip_prefix(b"-./") {
-                tell("-", name, "");
-                done += 1;
-            } else if let Some(name) = name.strip_prefix(b"=./") {
-                tell(
-                    "=",
-                    name,
-                    t(" (비어 있지 않아 남김)", " (stays: not empty)"),
-                );
-                full.push([name, b"/"].concat());
+            match &name[..] {
+                [b'-', b'.', b'/', name @ ..] => {
+                    tell("-", name, "");
+                    done += 1;
+                }
+                [b'=', b'.', b'/', name @ ..] => {
+                    let why = t(" (비어 있지 않아 남김)", " (stays: not empty)");
+                    tell("=", name, why);
+                    full.push([name, b"/"].concat());
+                }
+                [b'+', b'.', b'/', name @ ..] => kept.push(name.to_vec()),
+                _ => {}
             }
         }
         // (what the server did before the connection broke, say, is not known)
@@ -662,11 +696,10 @@ printf '%s\\0' \"$k$n\";";
             t(" (그 사이에 생겨 남김)", " (stays: it came since)"),
         );
     }
-    let mut left: Vec<Vec<u8>> = kept.iter().map(|k| k.to_vec()).collect();
     // (a folder that one of those is in says nothing more)
     full.retain(|f| !kept.iter().any(|k| k.starts_with(f)));
-    left.append(&mut full);
-    Ok(left)
+    kept.append(&mut full);
+    Ok(kept)
 }
 
 /// Do `step`. `known`: what the person agreed to have deleted; with anything
