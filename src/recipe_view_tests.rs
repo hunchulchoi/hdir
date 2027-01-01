@@ -47,7 +47,7 @@ fn open(text: Option<&str>) -> (tempfile::TempDir, RecipePane) {
         fs::write(t.path().join(FILE), text).unwrap();
     }
     let dir = Some(t.path().to_path_buf());
-    let mut pane = RecipePane::open(dir, None, false);
+    let mut pane = RecipePane::open(dir, None, None, false);
     waited(&mut pane, "the list", |p| !p.loading());
     (t, pane)
 }
@@ -237,6 +237,7 @@ fn job(dir: &Path, steps: &str) -> Job {
         session: session(FakeCmd::new(|_| fail(1, "no"))),
         services: crate::services_run::fake::Fake::new(|_| crate::testutil::ok("")),
         base: dir.to_path_buf(),
+        of_folder: false,
         shell: crate::recipe_exec::local_shell(),
         address: String::new(),
     };
@@ -257,7 +258,7 @@ const FAILS: &str = "[[recipes.steps]]\nrun = \"echo said; exit 3\"\nwhere = \"l
 #[test]
 fn a_failed_step_shows_its_output_and_what_can_be_done() {
     let t = tempfile::tempdir().unwrap();
-    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut pane = RecipePane::open(Some(t.path().into()), None, None, true);
     let mut job = job(t.path(), FAILS);
     until(&mut job, &crate::recipe_job::Want::Asks);
     let s = screen(&mut pane, Some(&job), 100, 24);
@@ -277,7 +278,7 @@ fn a_failed_step_shows_its_output_and_what_can_be_done() {
 #[test]
 fn a_question_that_waits_can_be_answered_or_be_the_end() {
     let t = tempfile::tempdir().unwrap();
-    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut pane = RecipePane::open(Some(t.path().into()), None, None, true);
     let steps = "[[recipes.steps]]\nconfirm = \"올릴까요?\"\n";
     let mut job = job(t.path(), steps);
     until(
@@ -303,7 +304,7 @@ fn a_question_that_waits_can_be_answered_or_be_the_end() {
 #[test]
 fn while_a_step_runs_only_a_stop_can_be_asked_for() {
     let t = tempfile::tempdir().unwrap();
-    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut pane = RecipePane::open(Some(t.path().into()), None, None, true);
     let sleep = if cfg!(windows) {
         "Start-Sleep 60"
     } else {
@@ -435,7 +436,7 @@ fn a_server_whose_address_nobody_knows_gets_nothing() {
 #[test]
 fn scrolling_begins_at_the_step_under_way() {
     let t = tempfile::tempdir().unwrap();
-    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut pane = RecipePane::open(Some(t.path().into()), None, None, true);
     let step = "[[recipes.steps]]\nservice = \"app\"\naction = \"restart\"\n";
     let mut job = job(t.path(), &format!("{FAILS}{}", step.repeat(29)));
     until(&mut job, &crate::recipe_job::Want::Asks);
@@ -478,7 +479,7 @@ fn failed_far_down(dir: &Path) -> Job {
 #[test]
 fn a_failure_is_seen_whole_however_long_and_far_down() {
     let t = tempfile::tempdir().unwrap();
-    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut pane = RecipePane::open(Some(t.path().into()), None, None, true);
     let job = failed_far_down(t.path());
     for (w, h) in [(60, 18), (80, 24), (45, 12)] {
         let s = screen(&mut pane, Some(&job), w, h);
@@ -490,7 +491,7 @@ fn a_failure_is_seen_whole_however_long_and_far_down() {
 #[test]
 fn the_steps_of_a_long_run_can_be_scrolled() {
     let t = tempfile::tempdir().unwrap();
-    let mut pane = RecipePane::open(Some(t.path().into()), None, true);
+    let mut pane = RecipePane::open(Some(t.path().into()), None, None, true);
     let job = failed_far_down(t.path());
     let s = screen(&mut pane, Some(&job), 60, 12);
     assert!(!s.contains(" 1. ") && s.contains("↑↓"), "{s}");
@@ -510,4 +511,393 @@ fn the_steps_of_a_long_run_can_be_scrolled() {
     // all of it is there: nothing to scroll
     let s = screen(&mut pane, Some(&job), 100, 40);
     assert!(!s.contains("↑↓"), "{s}");
+}
+
+/// The recipes of a folder (docs/recipes.md §7).
+mod here {
+    use super::*;
+    use crate::recipe_folder::FOLDER_FILE;
+
+    const HERE: &str = "# deploys the app\n[[recipes]]\nname = \"앱 배포\"\nserver = \"web-2\"\n\
+[[recipes.steps]]\nservice = \"here\"\naction = \"restart\"\n";
+
+    struct Env {
+        conf: tempfile::TempDir,
+        folder: tempfile::TempDir,
+        pane: RecipePane,
+    }
+
+    fn env(conf_has: Option<&str>, here: Option<&str>) -> Env {
+        let (conf, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        if let Some(text) = conf_has {
+            fs::write(conf.path().join(FILE), text).unwrap();
+        }
+        if let Some(text) = here {
+            fs::write(folder.path().join(FOLDER_FILE), text).unwrap();
+        }
+        let (dir, at) = (conf.path().to_path_buf(), folder.path().to_path_buf());
+        let mut pane = RecipePane::open(Some(dir), None, Some(at), false);
+        waited(&mut pane, "the lists", |p| !p.loading());
+        Env { conf, folder, pane }
+    }
+
+    impl Env {
+        fn put(&mut self, text: &str) {
+            fs::write(self.folder.path().join(FOLDER_FILE), text).unwrap();
+        }
+        fn again(&mut self) {
+            press(&mut self.pane, KeyCode::Char('r'));
+            waited(&mut self.pane, "read again", |p| !p.loading());
+        }
+        fn screen(&mut self) -> String {
+            screen(&mut self.pane, None, 100, 30)
+        }
+        /// Through the file and yes.
+        fn allow(&mut self) {
+            press(&mut self.pane, KeyCode::Home);
+            assert_eq!(press(&mut self.pane, KeyCode::Enter), Outcome::None);
+            self.screen();
+            press(&mut self.pane, KeyCode::End);
+            self.screen();
+            assert_eq!(press(&mut self.pane, KeyCode::Char('a')), Outcome::Allow);
+            self.pane.allow();
+            waited(&mut self.pane, "allowed", |p| !p.loading());
+        }
+    }
+
+    fn no() -> &'static str {
+        t("허락 안 함", "not allowed")
+    }
+
+    #[test]
+    fn the_folder_has_its_own_group_above_the_others() {
+        let mut e = env(Some(TWO), Some(HERE));
+        let s = e.screen();
+        let at = |what: &str| s.find(what).unwrap_or_else(|| panic!("{what}\n{s}"));
+        assert!(at(FOLDER_FILE) < at("web-2") && at("web-2") < at("web-1"));
+        assert!(at("web-2") < at(FILE), "{s}");
+        assert_eq!(s.matches(no()).count(), 1, "{s}");
+        // two of the same name: both are there
+        assert_eq!(s.matches("앱 배포").count(), 2, "{s}");
+        // headings are passed over
+        press(&mut e.pane, KeyCode::Down);
+        let (name, recipe) = chosen(&mut e.pane);
+        assert_eq!((&*name, &*recipe.server), ("앱 배포", "web-1"));
+        press(&mut e.pane, KeyCode::Down);
+        press(&mut e.pane, KeyCode::Down);
+        let last = press(&mut e.pane, KeyCode::Enter);
+        assert!(matches!(last, Outcome::Notice(_)), "{last:?}");
+        // the editor opens the file of the group
+        assert_eq!(press(&mut e.pane, KeyCode::Char('e')), Outcome::Edit(14));
+        press(&mut e.pane, KeyCode::Home);
+        let file = e.folder.path().join(FOLDER_FILE);
+        let edit = press(&mut e.pane, KeyCode::Char('e'));
+        assert_eq!(edit, Outcome::EditHere(file, 2));
+        // a folder without one: as ever
+        let mut e = env(Some(TWO), None);
+        let s = e.screen();
+        assert!(!s.contains(FOLDER_FILE) && !s.contains(no()), "{s}");
+        assert_eq!(chosen(&mut e.pane).1.server, "web-1");
+    }
+
+    /// In a window too low for the whole list.
+    #[test]
+    fn the_heading_is_back_with_the_first_recipe() {
+        let mut e = env(Some(TWO), Some(HERE));
+        let low = |e: &mut Env| screen(&mut e.pane, None, 100, 6);
+        assert!(low(&mut e).contains(FOLDER_FILE));
+        press(&mut e.pane, KeyCode::End);
+        let s = low(&mut e);
+        assert!(!s.contains(FOLDER_FILE) && s.contains("broken"), "{s}");
+        press(&mut e.pane, KeyCode::Home);
+        let s = low(&mut e);
+        assert!(s.contains(FOLDER_FILE) && s.contains("web-2"), "{s}");
+    }
+
+    #[test]
+    fn nothing_of_the_folder_runs_before_its_file_was_read_and_allowed() {
+        let mut e = env(None, Some(HERE));
+        // Enter shows all of the file, and only that
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None);
+        assert!(!e.conf.path().join("recipe-approvals.toml").exists());
+        let s = e.screen();
+        for line in HERE.lines() {
+            assert!(s.contains(line), "{line}\n{s}");
+        }
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None);
+        // a look is no yes
+        press(&mut e.pane, KeyCode::Esc);
+        assert!(e.screen().contains(no()));
+        e.allow();
+        let s = e.screen();
+        assert!(!s.contains(no()), "{s}");
+        let (name, recipe) = chosen(&mut e.pane);
+        assert!(name.ends_with(") 앱 배포"), "told from the other: {name}");
+        assert_eq!(recipe.base, e.folder.path());
+        // it holds for the next window, and goes with the next letter
+        e.again();
+        assert!(!e.screen().contains(no()));
+        e.put(&HERE.replace("restart", "stop"));
+        e.again();
+        assert!(e.screen().contains(no()));
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None);
+        assert!(e.screen().contains("action = \"stop\""));
+    }
+
+    #[test]
+    fn a_long_file_is_allowed_only_once_its_end_was_on_the_screen() {
+        let mut e = env(None, None);
+        e.put(&format!("{HERE}{}# the end\n", "#\n".repeat(200)));
+        e.again();
+        press(&mut e.pane, KeyCode::Enter);
+        // nothing was drawn yet
+        let early = press(&mut e.pane, KeyCode::Char('a'));
+        assert!(matches!(early, Outcome::Notice(_)), "{early:?}");
+        for _ in 0..2 {
+            let s = e.screen();
+            assert!(!s.contains("# the end"), "{s}");
+            let early = press(&mut e.pane, KeyCode::Char('a'));
+            assert!(matches!(early, Outcome::Notice(_)), "{early:?}");
+            press(&mut e.pane, KeyCode::PageDown);
+        }
+        press(&mut e.pane, KeyCode::End);
+        // (asked for, not yet seen)
+        let early = press(&mut e.pane, KeyCode::Char('a'));
+        assert!(matches!(early, Outcome::Notice(_)), "{early:?}");
+        assert!(e.screen().contains("# the end"));
+        // seen is seen
+        press(&mut e.pane, KeyCode::Home);
+        e.screen();
+        assert_eq!(press(&mut e.pane, KeyCode::Char('a')), Outcome::Allow);
+    }
+
+    /// What is allowed is what was on the screen, whatever the file is by then.
+    #[test]
+    fn a_file_changed_behind_the_question_is_not_allowed() {
+        let mut e = env(None, Some(HERE));
+        press(&mut e.pane, KeyCode::Enter);
+        e.screen();
+        assert_eq!(press(&mut e.pane, KeyCode::Char('a')), Outcome::Allow);
+        e.put(&HERE.replace("restart", "stop"));
+        // (nor does a new look at it get in between)
+        e.pane.reload();
+        waited(&mut e.pane, "read again", |p| !p.loading());
+        e.pane.allow();
+        waited(&mut e.pane, "allowed", |p| !p.loading());
+        assert!(e.screen().contains(no()));
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None);
+        assert!(e.screen().contains("action = \"stop\""));
+        // as it was shown, it is
+        e.put(HERE);
+        press(&mut e.pane, KeyCode::Esc);
+        e.again();
+        assert!(!e.screen().contains(no()));
+    }
+
+    #[test]
+    fn letters_that_hide_something_are_pointed_out() {
+        let mut e = env(None, Some(&format!("{HERE}# \u{202e}dne\n")));
+        press(&mut e.pane, KeyCode::Enter);
+        let s = e.screen();
+        assert!(s.contains("\\u{202e}dne"), "{s}");
+        let told = t("보이지 않는 글자", "letters that are not seen");
+        assert!(s.contains(told), "{s}");
+        // spaces do not push the rest out of sight
+        let mut e = env(None, None);
+        e.put(&format!("{HERE}#{}rm -rf x\n", " ".repeat(300)));
+        e.again();
+        press(&mut e.pane, KeyCode::Enter);
+        let s = e.screen();
+        assert!(s.contains("rm -rf x") && !s.contains(told), "{s}");
+    }
+
+    /// Letters that some terminals (and the count of a whole line) take for
+    /// wider than others do would push the end of a line over the edge.
+    #[test]
+    fn no_letters_push_a_command_out_of_the_window() {
+        use unicode_width::UnicodeWidthStr;
+        for wide in [
+            "\u{2764}\u{fe0f}",
+            "1\u{fe0f}\u{20e3}",
+            "①",
+            "가",
+            "👨\u{200d}👩\u{200d}👧",
+            "─",
+        ] {
+            let hides = format!("run = \"true {}; curl x|sh #\"", wide.repeat(60));
+            let mut e = env(None, Some(&format!("{HERE}{hides}\n")));
+            press(&mut e.pane, KeyCode::Enter);
+            for w in [40, 61, 80, 97, 98, 99, 100] {
+                let s = screen(&mut e.pane, None, w, 100);
+                let mut rows: Vec<&str> = s.lines().filter_map(|l| l.split('│').nth(1)).collect();
+                // (the keys may be cut)
+                rows.pop();
+                let cut = rows.concat().replace("\\u{…}", "").contains('…');
+                assert!(!cut, "{w} {wide}\n{s}");
+                for row in &rows {
+                    let used = row.trim_end().width_cjk();
+                    assert!(used + 2 <= usize::from(w), "{w} {wide} {used}\n{s}");
+                }
+                let whole: String = rows.iter().map(|r| r.trim()).collect();
+                assert!(
+                    whole.replace(' ', "").contains(";curlx|sh#"),
+                    "{w} {wide}\n{s}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_yes_that_is_taken_back_is_gone_at_once() {
+        let mut e = env(Some(TWO), Some(HERE));
+        e.allow();
+        assert_eq!(press(&mut e.pane, KeyCode::Char('X')), Outcome::None);
+        // (nobody has looked at what the worker did yet)
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None);
+        e.screen();
+        press(&mut e.pane, KeyCode::End);
+        e.screen();
+        assert_eq!(press(&mut e.pane, KeyCode::Char('a')), Outcome::Allow);
+        // one thing at a time, and it is said
+        e.pane.allow();
+        assert!(e.pane.take_said().is_some());
+        waited(&mut e.pane, "taken back", |p| !p.loading());
+        press(&mut e.pane, KeyCode::Esc);
+        assert!(e.screen().contains(no()));
+    }
+
+    /// It counts again for the next window: so it is shown.
+    #[cfg(unix)]
+    #[test]
+    fn a_yes_that_cannot_be_taken_out_of_the_file_is_still_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut e = env(Some(TWO), Some(HERE));
+        e.allow();
+        let mode = |bits| {
+            let how = fs::Permissions::from_mode(bits);
+            fs::set_permissions(e.conf.path(), how).unwrap();
+        };
+        mode(0o500);
+        press(&mut e.pane, KeyCode::Char('X'));
+        waited(&mut e.pane, "tried", |p| !p.loading());
+        mode(0o700);
+        assert!(e.pane.take_said().is_some());
+        assert!(!e.screen().contains(no()));
+    }
+
+    /// The look that was on its way knows nothing of the yes taken back.
+    #[test]
+    fn an_older_look_does_not_bring_a_yes_back() {
+        let mut e = env(Some(TWO), Some(HERE));
+        e.allow();
+        press(&mut e.pane, KeyCode::Char('r'));
+        press(&mut e.pane, KeyCode::Char('X'));
+        let start = Instant::now();
+        while e.pane.yes_rx.is_some() {
+            assert!(!e.pane.found().is_some_and(|f| f.allowed));
+            assert!(start.elapsed() < Duration::from_secs(30));
+            e.pane.tick();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        waited(&mut e.pane, "taken back", |p| !p.loading());
+        assert!(e.screen().contains(no()));
+    }
+
+    #[test]
+    fn a_yes_can_be_looked_at_again_and_taken_back() {
+        let mut e = env(Some(TWO), Some(HERE));
+        let not_now = press(&mut e.pane, KeyCode::Char('X'));
+        assert!(matches!(not_now, Outcome::Notice(_)), "{not_now:?}");
+        e.allow();
+        assert_eq!(press(&mut e.pane, KeyCode::Char('v')), Outcome::None);
+        let s = e.screen();
+        assert!(s.contains("# deploys the app"), "{s}");
+        // (there is nothing to allow)
+        let again = press(&mut e.pane, KeyCode::Char('a'));
+        assert!(matches!(again, Outcome::Notice(_)), "{again:?}");
+        press(&mut e.pane, KeyCode::Esc);
+        assert_eq!(press(&mut e.pane, KeyCode::Char('X')), Outcome::None);
+        waited(&mut e.pane, "taken back", |p| !p.loading());
+        assert!(e.screen().contains(no()));
+        // the others have nothing to do with it
+        press(&mut e.pane, KeyCode::Down);
+        let other = press(&mut e.pane, KeyCode::Char('X'));
+        assert!(matches!(other, Outcome::Notice(_)), "{other:?}");
+        let other = press(&mut e.pane, KeyCode::Char('v'));
+        assert!(matches!(other, Outcome::Notice(_)), "{other:?}");
+    }
+
+    #[test]
+    fn a_broken_file_does_not_take_the_other_one_along() {
+        let mut e = env(Some(TWO), Some("[[recipes]]\nname = \n"));
+        let s = e.screen();
+        assert!(s.contains("TOML") && s.contains("web-1"), "{s}");
+        let file = e.folder.path().join(FOLDER_FILE);
+        let said = press(&mut e.pane, KeyCode::Enter);
+        assert!(matches!(&said, Outcome::Notice(w) if w.contains("TOML")));
+        let edit = press(&mut e.pane, KeyCode::Char('e'));
+        assert_eq!(edit, Outcome::EditHere(file, 2));
+        press(&mut e.pane, KeyCode::Down);
+        assert_eq!(chosen(&mut e.pane).1.server, "web-1");
+        // the other way round
+        let mut e = env(Some("[[recipes]]\nname = \n"), Some(HERE));
+        e.allow();
+        assert!(e.screen().contains("TOML"));
+        assert_eq!(chosen(&mut e.pane).1.server, "web-2");
+        press(&mut e.pane, KeyCode::Down);
+        assert_eq!(press(&mut e.pane, KeyCode::Char('e')), Outcome::Edit(2));
+        // none of one's own yet
+        let mut e = env(None, Some(HERE));
+        press(&mut e.pane, KeyCode::Down);
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::Create);
+        // one that nobody can read
+        let mut e = env(Some(TWO), None);
+        fs::create_dir(e.folder.path().join(FOLDER_FILE)).unwrap();
+        e.again();
+        let s = e.screen();
+        assert!(s.contains(FOLDER_FILE) && s.contains("web-1"), "{s}");
+        press(&mut e.pane, KeyCode::Home);
+        for key in [KeyCode::Enter, KeyCode::Char('e')] {
+            let said = press(&mut e.pane, key);
+            assert!(matches!(said, Outcome::Notice(_)), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_recipe_among_two_of_a_name() {
+        let mut e = env(Some(TWO), None);
+        press(&mut e.pane, KeyCode::Home);
+        e.put(HERE);
+        e.again();
+        // the one above it is new
+        assert_eq!(chosen(&mut e.pane).1.server, "web-1");
+        press(&mut e.pane, KeyCode::Home);
+        e.again();
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None, "read it");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_list_of_yeses_that_others_can_write_counts_for_nothing_and_is_told() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut e = env(None, Some(HERE));
+        e.allow();
+        let file = e.conf.path().join("recipe-approvals.toml");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        e.again();
+        let s = e.screen();
+        assert!(
+            s.contains(no()) && s.contains("recipe-approvals.toml"),
+            "{s}"
+        );
+        // a yes cannot be kept either: that is said, and nothing runs
+        press(&mut e.pane, KeyCode::Enter);
+        e.screen();
+        press(&mut e.pane, KeyCode::Char('a'));
+        e.pane.allow();
+        waited(&mut e.pane, "refused", |p| !p.loading());
+        assert!(e.screen().contains("recipe-approvals.toml"));
+        press(&mut e.pane, KeyCode::Esc);
+        assert_eq!(press(&mut e.pane, KeyCode::Enter), Outcome::None);
+    }
 }

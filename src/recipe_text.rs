@@ -258,6 +258,15 @@ fn files_rows(look: &Look, out: &mut Vec<Row>) {
             crate::tr!("     외 {more}개", "     and {more} more"),
         ));
     }
+    if let (n @ 1.., false) = (look.outside, look.files.is_empty()) {
+        out.push((
+            Tone::Red,
+            crate::tr!(
+                "     폴더 밖으로 나가는 링크 {n}개는 따라가지 않음",
+                "     {n} links that lead out of the folder are not followed"
+            ),
+        ));
+    }
 }
 
 /// What stands below the line of a step.

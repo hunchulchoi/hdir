@@ -192,6 +192,7 @@ pub mod props_view;
 pub mod props_xattr;
 pub mod pwalk;
 pub mod recipe_exec;
+pub mod recipe_folder;
 pub mod recipe_job;
 pub mod recipe_plan;
 pub mod recipe_run;
