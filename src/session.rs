@@ -11,7 +11,7 @@
 //!   terminal; everything else is `BatchMode=yes`.
 
 use std::ffi::OsString;
-use std::io::{Read, Seek};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -138,6 +138,11 @@ pub trait StreamHandle: Send + Sync {
     fn wait(&self) -> Option<i32>;
     /// Like [`wait`](Self::wait), for `limit` at most; `None`: still running.
     fn wait_for(&self, limit: Duration) -> Option<Option<i32>>;
+    /// Write `bytes` into its stdin, which stays open. Blocks until it took
+    /// them, or was killed.
+    fn feed(&self, _bytes: &[u8]) -> Result<(), String> {
+        Err(crate::i18n::t("지원하지 않음", "Not supported").into())
+    }
 }
 
 /// A long-lived child: what it prints, and the handle to stop it.
@@ -706,6 +711,15 @@ impl StreamHandle for ChildHandle {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    fn feed(&self, bytes: &[u8]) -> Result<(), String> {
+        let mut stdin = self.stdin.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pipe) = stdin.as_mut() else {
+            return Err(cancelled_msg().into());
+        };
+        let wrote = pipe.write_all(bytes).and_then(|()| pipe.flush());
+        wrote.map_err(|e| e.to_string())
     }
 }
 
@@ -4133,6 +4147,32 @@ mod tests {
         stream.stdout.read_to_end(&mut rest).unwrap(); // EOF: it is dead
         // a signal leaves no exit code on unix
         assert_eq!(stream.handle.wait().is_none(), cfg!(unix));
+    }
+
+    /// More than a pipe holds, for a program that reads nothing.
+    #[test]
+    fn a_child_is_killed_while_its_input_is_being_written() {
+        let argv: Vec<OsString> = if cfg!(windows) {
+            ["ping", "-n", "60", "127.0.0.1"]
+                .map(OsString::from)
+                .to_vec()
+        } else {
+            ["sleep", "60"].map(OsString::from).to_vec()
+        };
+        let stream = SystemCmd.spawn_stream(&argv).unwrap();
+        let handle = Arc::clone(&stream.handle);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(handle.feed(&vec![b'x'; 1 << 20])));
+        let short = Duration::from_millis(100);
+        assert!(rx.recv_timeout(short).is_err(), "nobody reads it");
+        let (handle, (killed, done)) = (Arc::clone(&stream.handle), std::sync::mpsc::channel());
+        std::thread::spawn(move || {
+            handle.kill();
+            let _ = killed.send(());
+        });
+        let long = Duration::from_secs(20);
+        done.recv_timeout(long).expect("kill waits for the writer");
+        assert!(rx.recv_timeout(long).expect("still writing").is_err());
     }
 
     #[test]

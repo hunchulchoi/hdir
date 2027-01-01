@@ -94,9 +94,9 @@ impl Job {
         Job {
             name,
             server,
+            out: Output::without(run.secrets().clone()),
             run,
             hands,
-            out: Output::default(),
             cancel: Arc::default(),
             what: None,
             waits: Waits::Nothing,
@@ -193,7 +193,8 @@ impl Job {
 
     fn start(&mut self, what: Do) -> Option<Want> {
         self.told = None;
-        self.out = Output::default();
+        // (of all steps: a log may have what an earlier one was given)
+        self.out = Output::without(self.run.secrets().clone());
         self.cancel = Arc::default();
         if matches!(what, Do::LogUnit { .. } | Do::LogPath(_)) {
             self.waits = Waits::Terminal;
@@ -227,6 +228,11 @@ impl Job {
     fn came(&mut self, how: Came) {
         self.waits = Waits::Nothing;
         self.touched &= matches!(how, Came::Failed(_));
+        let how = match how {
+            // (it goes into the journal and the record of failures)
+            Came::Failed(why) => Came::Failed(self.out.blot(&why)),
+            how => how,
+        };
         self.run.came(self.run.at(), how);
     }
 

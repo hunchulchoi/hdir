@@ -302,11 +302,30 @@ fn step_rows(step: &Step, planned: Option<&Planned>, out: &mut Vec<Row>) {
             }
         }
         Step::Run {
-            command, timeout, ..
+            command,
+            timeout,
+            secret,
+            ..
         } => {
             whole(command, out);
             let time = time_text(*timeout);
             limit(crate::tr!("길어도 {time}", "{time} at most"), out);
+            let known = planned.and_then(|p| p.what.as_ref().ok());
+            for name in secret {
+                if matches!(known, Some(Do::Run { secrets, .. }) if secrets.is_short(name)) {
+                    let text = crate::tr!(
+                        "     비밀 값 {name}: 너무 짧아 출력에 나오면 가리지 못함",
+                        "     secret {name}: too short to be hidden where a command writes it"
+                    );
+                    out.push((Tone::Red, text));
+                } else {
+                    let text = crate::tr!(
+                        "비밀 값 {name}: 화면과 기록에 나오지 않음",
+                        "secret {name}: never shown nor recorded"
+                    );
+                    limit(text, out);
+                }
+            }
         }
         Step::Service { scope, .. } => {
             if *scope == Scope::User {

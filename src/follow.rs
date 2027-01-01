@@ -2,6 +2,7 @@
 //! into clean lines in a bounded ring, with a regex filter, a search and a
 //! following / paused view. No IO and no clock here.
 
+use crate::recipe_secret::Secrets;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -125,6 +126,8 @@ pub struct Follow {
     pub notice: Option<String>,
     /// The "field filters are for JSON lines" notice was given already.
     plain_notice_done: bool,
+    /// While there are any, the line that is being written is not shown.
+    secrets: Secrets,
     pub input: Option<Input>,
     /// Lines looked at by the filter (tests: new lines only).
     pub scans: usize,
@@ -179,6 +182,11 @@ fn ranges(re: &Regex, text: &str) -> Vec<Range<usize>> {
 }
 
 impl Follow {
+    /// These are blotted out of what is fed from now on.
+    pub fn hide(&mut self, secrets: Secrets) {
+        self.secrets = secrets;
+    }
+
     pub fn new() -> Self {
         Self {
             lines: VecDeque::new(),
@@ -205,6 +213,7 @@ impl Follow {
             hscroll: 0,
             notice: None,
             plain_notice_done: false,
+            secrets: Secrets::default(),
             input: None,
             scans: 0,
         }
@@ -257,7 +266,7 @@ impl Follow {
     pub fn marker(&mut self, text: &str) -> bool {
         let before = self.signature();
         self.unmount_open();
-        self.close_open();
+        self.close_open(false);
         self.pending.clear();
         self.esc = Seq::None;
         self.cr = false;
@@ -302,7 +311,16 @@ impl Follow {
         }
     }
 
+    /// The line that is being written, while it is not to be shown: half a
+    /// secret would not be known for one.
+    fn held(&self) -> Option<u64> {
+        (!self.secrets.is_empty() && self.has_open()).then(|| self.next_seq() - 1)
+    }
+
     fn mount_open(&mut self) {
+        if self.held().is_some() {
+            return;
+        }
         if let Some(line) = self.lines.back()
             && line.open
         {
@@ -318,8 +336,8 @@ impl Follow {
         }
     }
 
-    /// The open line (if any) is complete.
-    fn close_open(&mut self) {
+    /// The open line (if any) is complete; `whole`: as it was written.
+    fn close_open(&mut self, whole: bool) {
         let Some(line) = self.lines.back_mut() else {
             return;
         };
@@ -327,6 +345,13 @@ impl Follow {
             return;
         }
         line.open = false;
+        if !self.secrets.is_empty() {
+            line.text = match line.text.strip_suffix('…').filter(|_| self.cut) {
+                Some(text) => self.secrets.blot_cut(text) + "…",
+                None if whole => self.secrets.blot(&line.text),
+                None => self.secrets.blot_cut(&line.text),
+            };
+        }
         self.bytes += line.text.len();
         self.scans += 1;
         let ok = passes(&self.filter, line);
@@ -338,18 +363,18 @@ impl Follow {
 
     fn newline(&mut self) {
         self.cr = false;
-        self.cut = false;
         self.cur_w = 0;
         if self.has_open() {
-            self.close_open();
+            self.close_open(true);
         } else {
             self.lines.push_back(Line {
                 text: String::new(),
                 kind: LineKind::Text,
                 open: true,
             });
-            self.close_open();
+            self.close_open(true);
         }
+        self.cut = false;
     }
 
     fn trim(&mut self) {
@@ -740,8 +765,10 @@ impl Follow {
         if pat.is_empty() {
             self.filter = None;
             self.scan_low = None;
+            let held = self.held();
             self.shown = (0..self.lines.len() as u64)
                 .map(|i| self.base + i)
+                .filter(|seq| Some(*seq) != held)
                 .collect();
             return Ok(());
         }
@@ -762,7 +789,8 @@ impl Follow {
         };
         self.filter = Some((pat.to_string(), compiled));
         self.shown.clear();
-        self.scan_low = Some(self.next_seq());
+        // (one that is held is looked at when it ends)
+        self.scan_low = Some(self.held().unwrap_or_else(|| self.next_seq()));
         Ok(())
     }
 
@@ -1024,6 +1052,63 @@ mod tests {
     }
 
     // ---- bytes to lines
+
+    fn hiding(names: &[(&str, &'static str)]) -> Follow {
+        let step = crate::recipes::Step::Run {
+            command: String::new(),
+            place: crate::recipes::Place::Local,
+            timeout: std::time::Duration::ZERO,
+            secret: names.iter().map(|(n, _)| n.to_string()).collect(),
+        };
+        let value = |name: &str| {
+            names
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, v)| v.into())
+        };
+        let mut f = Follow::new();
+        f.hide(crate::recipe_secret::Secrets::read(&[step], value));
+        f
+    }
+
+    /// A value may come in two pieces, and one may be the beginning of
+    /// another: a line is shown when it is whole.
+    #[test]
+    fn the_secrets_of_a_recipe_are_on_no_line() {
+        let mut f = hiding(&[("A", "q7-secret"), ("B", "q7-secret-two")]);
+        f.feed(b"one q7-secret x\ntwo q7-sec");
+        assert_eq!(f.texts(), ["one *** x"]);
+        f.feed(b"ret");
+        assert_eq!(f.texts(), ["one *** x"]);
+        f.feed(b"-two\x1b[0m!\nthree");
+        assert_eq!(f.texts(), ["one *** x", "two ***!"]);
+        assert!(f.all_lines()[..2].iter().all(|(t, _)| !t.contains("q7")));
+        // nor by way of a filter, which finds a line that ends later
+        f.set_filter("t").unwrap();
+        while f.refilter(10) {}
+        assert_eq!(f.texts(), ["two ***!"]);
+        f.feed(b" q7-secret\n");
+        assert_eq!(f.texts(), ["two ***!", "three ***"]);
+        f.feed(b"four q7-");
+        f.set_filter("").unwrap();
+        assert_eq!(f.texts(), ["one *** x", "two ***!", "three ***"]);
+        f.set_filter("q7").unwrap();
+        while f.refilter(10) {}
+        assert!(f.texts().is_empty(), "{:?}", f.texts());
+        // the end of the stream
+        f.feed(b"sec");
+        f.marker("the end");
+        f.set_filter("").unwrap();
+        assert_eq!(f.texts()[3..], ["four ***", "the end"]);
+        f.feed(b"no more q7");
+        f.marker("again");
+        assert_eq!(f.texts()[5..], ["no more q7", "again"]);
+        // one that is too long is cut anywhere
+        let room = MAX_LINE_BYTES - '…'.len_utf8() - 6;
+        f.feed(format!("{} q7-secret\n", "x".repeat(room - 1)).as_bytes());
+        let last = f.texts().pop().unwrap();
+        assert!(last.ends_with("x ***…"), "{:?}", &last[last.len() - 20..]);
+    }
 
     #[test]
     fn follow_whole_and_split_lines_come_out_as_lines() {

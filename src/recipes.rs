@@ -79,6 +79,8 @@ pub enum Step {
         command: String,
         place: Place,
         timeout: Duration,
+        /// Names out of hdir's own environment ([`crate::recipe_secret`]).
+        secret: Vec<String>,
     },
     Service {
         unit: Template,
@@ -708,10 +710,45 @@ impl Reading<'_> {
         Ok(out)
     }
 
+    fn secret(&self, t: &dyn TableLike) -> Read<Vec<String>> {
+        let Some(item) = t.get("secret") else {
+            return Ok(Vec::new());
+        };
+        let list = item.as_array().and_then(|a| {
+            let names = a.iter().map(|v| v.as_str().map(str::to_string));
+            names.collect::<Option<Vec<String>>>()
+        });
+        let Some(names) = list.filter(|l| !l.is_empty()) else {
+            let must = crate::i18n::t(
+                "[\"DEPLOY_TOKEN\"]처럼 이름의 목록으로 적어야 함",
+                "write a list of names like [\"DEPLOY_TOKEN\"]",
+            );
+            return Err(self.no(t, "secret", wrong("secret", must)));
+        };
+        for (i, name) in names.iter().enumerate() {
+            let shown = crate::compare_view::sanitize(name);
+            if !crate::recipe_secret::may_be_named(name) {
+                let why = crate::tr!(
+                    "secret: \"{shown}\"은(는) 쓸 수 없는 이름 (영어 대문자, 숫자, _만. HDIR_로 시작하는 것과 PATH처럼 셸이 쓰는 것은 안 됨)",
+                    "secret: \"{shown}\" cannot be used (capital letters, digits and _ only; not HDIR_… nor what a shell uses, like PATH)"
+                );
+                return Err(self.no(t, "secret", why));
+            }
+            if names[..i].contains(name) {
+                let why = crate::tr!(
+                    "secret: {shown}이(가) 두 번 있음",
+                    "secret: {shown} is there twice"
+                );
+                return Err(self.no(t, "secret", why));
+            }
+        }
+        Ok(names)
+    }
+
     fn step(&self, t: &Table, known: &Known) -> Read<Step> {
         const KINDS: [(&str, &[&str]); 7] = [
             ("copy", &["to", "many"]),
-            ("run", &["where", "timeout"]),
+            ("run", &["where", "timeout", "secret"]),
             ("service", &["action", "scope"]),
             ("docker", &["action"]),
             ("check", &["timeout", "every"]),
@@ -756,6 +793,7 @@ impl Reading<'_> {
                     command,
                     place: place.ok_or_else(|| self.missing(t, "where"))?,
                     timeout: self.timeout(t)?,
+                    secret: self.secret(t.0)?,
                 })
             }
             "service" => {

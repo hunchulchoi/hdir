@@ -91,6 +91,7 @@ fn values() -> Values {
         file: None,
         date: "20270101-093000".into(),
         ask: Vec::new(),
+        secrets: Default::default(),
     }
 }
 
@@ -709,6 +710,30 @@ mod here {
         press(&mut e.pane, KeyCode::Enter);
         let s = e.screen();
         assert!(s.contains("rm -rf x") && !s.contains(told), "{s}");
+    }
+
+    #[test]
+    fn the_secrets_that_a_file_wants_are_told_above_it() {
+        let told = t("비밀 값", "secret");
+        let mut e = env(None, Some(HERE));
+        press(&mut e.pane, KeyCode::Enter);
+        assert!(!e.screen().contains(told));
+        let run = |names: &str| {
+            format!(
+                "[[recipes.steps]]\nrun = \"x\"\nwhere = \"remote\"\ntimeout = \"5s\"\nsecret = [{names}]\n"
+            )
+        };
+        let more = format!(
+            "{HERE}{}{}",
+            run("\"DEPLOY_TOKEN\""),
+            run("\"DEPLOY_TOKEN\", \"OTHER\"")
+        );
+        let mut e = env(None, Some(&more));
+        press(&mut e.pane, KeyCode::Enter);
+        let s = e.screen();
+        let row = s.lines().find(|l| l.contains(told)).expect(&s);
+        assert!(row.contains("DEPLOY_TOKEN, OTHER"), "{s}");
+        assert_eq!(row.matches("DEPLOY_TOKEN").count(), 1, "{s}");
     }
 
     /// Letters that some terminals (and the count of a whole line) take for

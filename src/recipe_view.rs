@@ -229,6 +229,8 @@ struct ReadPage {
     lines: Vec<(String, bool)>,
     allowed: bool,
     distrust: Option<String>,
+    /// The names of the secrets that its commands get.
+    secrets: Vec<String>,
     scroll: usize,
     /// Its end was on the screen.
     seen: bool,
@@ -236,7 +238,17 @@ struct ReadPage {
 
 impl ReadPage {
     fn new(found: &Found) -> ReadPage {
+        let steps = (found.entries.iter().flatten())
+            .filter_map(|e| e.recipe.as_ref().ok())
+            .flat_map(|r| &r.steps);
+        let mut secrets: Vec<String> = Vec::new();
+        for name in steps.flat_map(crate::recipe_secret::names) {
+            if !secrets.contains(name) {
+                secrets.push(name.clone());
+            }
+        }
         ReadPage {
+            secrets,
             lines: found.text.lines(),
             text: Arc::clone(&found.text),
             allowed: found.allowed,
@@ -258,6 +270,14 @@ impl ReadPage {
                 " It has letters that are not seen: written as \\u{…} in the red lines",
             );
             rows.push((Tone::Red, text.into()));
+        }
+        if !self.secrets.is_empty() {
+            let names = self.secrets.join(", ");
+            let text = crate::tr!(
+                " 명령이 받는 비밀 값 (이 컴퓨터의 환경 변수): {names}",
+                " Its commands get these secrets (from the environment here): {names}"
+            );
+            rows.push((Tone::Red, text));
         }
         if let Some(why) = &self.distrust {
             rows.push((Tone::Red, format!(" {}", sanitize(why))));
