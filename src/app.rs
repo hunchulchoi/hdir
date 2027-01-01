@@ -420,7 +420,9 @@ pub enum PendingAction {
     /// End the step of the recipe that runs.
     RecipeEnd,
     /// Let `sudo` of a recipe have the terminal.
-    RecipeSudo,
+    RecipeSudo(update_glue::Unasked),
+    /// The question of a step of the recipe that runs.
+    RecipeConfirm(Option<update_glue::Unasked>),
     FailLogClear(crate::failure_log::Snapshot),
     FailLogRemove(Box<crate::failure_log::Entry>),
     /// Throw away the journal as it was read.
@@ -1654,8 +1656,8 @@ enum BgKind {
         panel: usize,
         cwd: PathBuf,
         paths: Vec<PathBuf>,
-        /// Set by Esc: only a delete over SFTP can be stopped.
-        stop: Option<Arc<AtomicBool>>,
+        /// Set by Esc.
+        stop: Arc<AtomicBool>,
     },
     /// Download a remote file to a private temp dir for `purpose`.
     RemoteFetch {

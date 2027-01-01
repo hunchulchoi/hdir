@@ -75,6 +75,13 @@ impl Unasked {
         taken
     }
 
+    /// A key that belongs to the panels: whoever pressed it is at work there,
+    /// and the next one is no answer either.
+    pub(super) fn was_for_the_panels(&mut self, now: u64) {
+        let ready = now.saturating_add(dialog::ALIAS_SETTLE_MS);
+        self.ready = self.ready.max(ready);
+    }
+
     pub(super) fn answers(key: &KeyEvent, letters: &str) -> bool {
         match key.code {
             KeyCode::Enter => true,

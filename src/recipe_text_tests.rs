@@ -184,3 +184,22 @@ fn the_starter_is_an_example_that_does_nothing() {
         "{all:?}\n{example}"
     );
 }
+
+#[test]
+fn a_container_and_a_question_are_read_before_they_come() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = "docker = \"web-{version}\"\naction = \"restart\"\n--\nconfirm = \"{version}으로 바꿀까요?\"\n";
+    let r = recipe(t.path(), steps);
+    let p = plan(&r, false);
+    let line = |i: usize| step_line(&r.steps[i], Some(&p[i]));
+    assert!(line(0).ends_with(" web-1.2 restart"), "{}", line(0));
+    assert!(line(1).ends_with(": 1.2으로 바꿀까요?"), "{}", line(1));
+    let all = texts(&preview_rows(&r, Some(&target(false)), &values(), &p));
+    assert!(all.contains(&line(0)) && all.contains(&line(1)), "{all}");
+    assert!(step_line(&r.steps[0], None).contains("web-{version}"));
+    assert_eq!(
+        r.steps.iter().map(step_key).collect::<Vec<_>>(),
+        ["docker", "confirm"]
+    );
+    assert!(r.steps.iter().all(|s| !step_word(s).is_empty()));
+}

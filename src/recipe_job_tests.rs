@@ -33,6 +33,7 @@ fn job_with(dir: &Path, steps: &str, services: Arc<Fake>) -> Job {
         crate::testutil::fail(1, "not here")
     }));
     let hands = Hands {
+        docker: Arc::new(crate::docker_run::Unavailable),
         session,
         services,
         base,
@@ -276,4 +277,231 @@ fn a_cancel_ends_the_step_and_a_stop_what_follows() {
     assert_eq!(three.tick(), None);
     three.stop_after();
     assert_eq!(want(&mut three), Want::Over(End::Stopped(1)));
+}
+
+fn fates(job: &Job) -> Vec<Fate> {
+    job.fates("ended")
+}
+
+#[test]
+fn a_step_that_failed_may_have_done_half_of_its_work() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &joined(&[&local("exit 3"), &local("exit 0")]));
+    assert_eq!(want(&mut j), Want::Asks);
+    let why = || crate::tr!("종료 코드 {}", "exit code {}", 3);
+    let not = || Fate::Nothing(crate::i18n::t("시작하지 않음", "not started").into());
+    assert_eq!(fates(&j), [Fate::Partly(why()), not()]);
+    j.skip();
+    assert!(matches!(want(&mut j), Want::Over(_)));
+    let passed = crate::tr!("{} (건너뜀)", "{} (passed over)", why());
+    assert_eq!(fates(&j), [Fate::Partly(passed), Fate::Done]);
+}
+
+/// What the first try did is not undone by a second that did not begin.
+#[test]
+fn a_second_try_that_does_not_begin_leaves_what_the_first_did() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &local("exit 3"));
+    assert_eq!(want(&mut j), Want::Asks);
+    j.retry();
+    assert_eq!(fates(&j), [Fate::Partly("ended".into())]);
+    // (the folder it runs in is gone)
+    fs::remove_dir_all(t.path().join("here")).unwrap();
+    assert_eq!(want(&mut j), Want::Asks);
+    assert!(matches!(&fates(&j)[0], Fate::Partly(_)), "{:?}", fates(&j));
+}
+
+#[test]
+fn a_step_that_could_not_begin_did_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &local("exit 0"));
+    fs::remove_dir_all(t.path().join("here")).unwrap();
+    assert_eq!(want(&mut j), Want::Asks);
+    assert!(matches!(&fates(&j)[0], Fate::Nothing(_)), "{:?}", fates(&j));
+}
+
+/// A check only looks, whatever it says.
+#[test]
+fn a_check_that_fails_did_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = "check = { port = 80 }\ntimeout = \"1s\"\nevery = \"1s\"";
+    let mut j = job(t.path(), steps);
+    assert_eq!(want(&mut j), Want::Asks);
+    assert!(matches!(&fates(&j)[0], Fate::Nothing(_)), "{:?}", fates(&j));
+}
+
+/// Of the files of two folders the first went, the second did not.
+#[test]
+fn a_copy_that_sent_some_of_its_files_is_partly_done() {
+    for sent in [false, true] {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "x/a.jar");
+        file(t.path(), "y/b.jar");
+        let mut j = job(t.path(), "copy = \"*/*.jar\"\nto = \"/srv\"\nmany = true");
+        assert!(matches!(want(&mut j), Want::Copy(_)));
+        // (as hdir ends)
+        assert_eq!(fates(&j), [Fate::Nothing("ended".into())]);
+        if sent {
+            assert!(matches!(j.copied(Ok(())), Some(Want::Copy(_))));
+        }
+        j.copied(Err("no".into()));
+        assert_eq!(want(&mut j), Want::Asks);
+        let no = "no".to_string();
+        let expected = if sent {
+            Fate::Partly(no)
+        } else {
+            Fate::Nothing(no)
+        };
+        assert_eq!(fates(&j), [expected]);
+    }
+}
+
+/// Whatever became of the step before it.
+#[test]
+fn what_one_step_did_is_not_said_of_the_next() {
+    for first in [COPY, &local("exit 3")] {
+        let t = tempfile::tempdir().unwrap();
+        file(t.path(), "a.jar");
+        let mut j = job(t.path(), &joined(&[first, &local("exit 0")]));
+        match want(&mut j) {
+            Want::Copy(_) => {
+                j.copied(Ok(()));
+            }
+            _ => j.skip(),
+        }
+        fs::remove_dir_all(t.path().join("here")).unwrap();
+        assert_eq!(want(&mut j), Want::Asks);
+        assert!(matches!(&fates(&j)[1], Fate::Nothing(_)), "{:?}", fates(&j));
+    }
+}
+
+#[test]
+fn a_service_did_something_only_if_it_got_the_terminal() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), RESTART);
+    assert!(matches!(want(&mut j), Want::Terminal(_)));
+    j.ran(Err("no terminal".into()));
+    assert_eq!(fates(&j), [Fate::Nothing("no terminal".into())]);
+    j.retry();
+    assert!(matches!(want(&mut j), Want::Terminal(_)));
+    j.ran(Ok(1));
+    assert!(matches!(&fates(&j)[0], Fate::Partly(_)), "{:?}", fates(&j));
+}
+
+/// The jobs know better than their end what of a copy is on the server.
+#[test]
+fn a_copy_that_ended_early_did_something_if_the_jobs_say_so() {
+    let t = tempfile::tempdir().unwrap();
+    file(t.path(), "a.jar");
+    let mut j = job(t.path(), COPY);
+    j.sent_some();
+    assert!(matches!(want(&mut j), Want::Copy(_)));
+    // (said too early, of nothing)
+    assert_eq!(fates(&j), [Fate::Nothing("ended".into())]);
+    j.sent_some();
+    assert_eq!(fates(&j), [Fate::Partly("ended".into())]);
+    j.copied(Err("no".into()));
+    assert_eq!(want(&mut j), Want::Asks);
+    assert_eq!(fates(&j), [Fate::Partly("no".into())]);
+}
+
+/// Stopped after `r`, before the step began once more: hdir goes on.
+#[test]
+fn a_run_that_was_stopped_does_not_say_that_hdir_ended() {
+    let t = tempfile::tempdir().unwrap();
+    let mut j = job(t.path(), &local("exit 3"));
+    assert_eq!(want(&mut j), Want::Asks);
+    j.retry();
+    assert_eq!(fates(&j), [Fate::Partly("ended".into())]);
+    j.stop_after();
+    assert_eq!(want(&mut j), Want::Over(End::Stopped(0)));
+    let why = t2("여기서 멈춤", "stopped here");
+    assert_eq!(fates(&j), [Fate::Partly(why)]);
+}
+
+const ASKS: &str = "confirm = \"go on?\"\n";
+
+#[test]
+fn a_question_is_asked_once_and_nothing_goes_on_without_an_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let mut job = job(t.path(), &joined(&[ASKS, &local("echo after")]));
+    assert!(!job.is_asking());
+    job.answered(true);
+    assert_eq!(want(&mut job), Want::Question("go on?".into()));
+    assert!(job.is_asking());
+    // what answers for the terminal or a copy is no answer to it
+    job.ran(Ok(0));
+    job.copied(Ok(()));
+    job.look_again();
+    for _ in 0..20 {
+        assert_eq!(job.tick(), None);
+    }
+    assert_eq!(job.run.states()[0], State::Running);
+    job.answered(true);
+    assert!(!job.is_asking());
+    assert_eq!(want(&mut job), Want::Over(End::Done));
+    assert_eq!(job.output().lines(), ["after"]);
+    assert_eq!(fates(&job), [Fate::Done, Fate::Done]);
+}
+
+#[test]
+fn a_no_ends_the_run_and_is_no_failure() {
+    let t = tempfile::tempdir().unwrap();
+    let steps = joined(&[&local("echo one"), ASKS, &local("echo two")]);
+    let mut job = job(t.path(), &steps);
+    assert_eq!(want(&mut job), Want::Question("go on?".into()));
+    job.answered(false);
+    assert!(!job.is_asking());
+    assert_eq!(want(&mut job), Want::Over(End::Stopped(1)));
+    let states = [State::Done, State::Waiting, State::Waiting];
+    assert_eq!(job.run.states(), states);
+    let none = Fate::Nothing(t2("시작하지 않음", "not started"));
+    assert_eq!(fates(&job), [Fate::Done, none.clone(), none]);
+}
+
+fn t2(ko: &'static str, en: &'static str) -> String {
+    crate::i18n::t(ko, en).into()
+}
+
+/// A late answer must not end, or pass over, a command that runs.
+#[test]
+fn an_answer_to_no_question_changes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    for yes in [true, false] {
+        let mut job = job(t.path(), &joined(&[&local("exit 3"), ASKS]));
+        assert_eq!(job.tick(), None);
+        job.answered(yes);
+        assert_eq!(job.run.states()[0], State::Running);
+        assert_eq!(want(&mut job), Want::Asks);
+        job.answered(yes);
+        assert!(why(&job).contains('3'));
+    }
+}
+
+#[test]
+fn a_run_that_was_to_stop_does_so_after_the_answer() {
+    let t = tempfile::tempdir().unwrap();
+    let mut job = job(t.path(), &joined(&[ASKS, &local("echo two")]));
+    want(&mut job);
+    job.stop_after();
+    assert_eq!(job.tick(), None);
+    job.answered(true);
+    assert_eq!(want(&mut job), Want::Over(End::Stopped(1)));
+}
+
+#[test]
+fn a_container_that_failed_may_have_done_something() {
+    use crate::docker_run::fake::Fake as Docker;
+    let t = tempfile::tempdir().unwrap();
+    let list = "{\"ID\":\"0123456789ab\",\"Names\":\"web\"}\n";
+    for (list, partly) in [(list, true), ("", false)] {
+        let mut job = job(t.path(), "docker = \"web\"\naction = \"restart\"\n");
+        job.hands.docker = Docker::new(move |a| match a[0].as_str() {
+            "ps" => crate::testutil::ok(list),
+            _ => crate::testutil::fail(1, "no"),
+        });
+        assert_eq!(want(&mut job), Want::Asks);
+        let got = fates(&job);
+        assert_eq!(matches!(got[0], Fate::Partly(_)), partly, "{got:?}");
+    }
 }

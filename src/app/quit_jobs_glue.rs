@@ -121,6 +121,8 @@ impl App {
         self.stop_git_write();
         let left = end.saturating_duration_since(Instant::now());
         let clean = self.quit_job(left, err);
+        // (how much of its copy is there is known now)
+        self.journal_recipe();
         let left = end.saturating_duration_since(Instant::now());
         let clean = self.quit_pack(left.max(PERM_STOP_MIN), err) && clean;
         let left = end.saturating_duration_since(Instant::now());
@@ -317,7 +319,8 @@ impl App {
                 };
                 let _ = writeln!(err, "hdir: {why}");
                 self.record_quit_running(id, &why);
-                self.journal_job_unheard(id);
+                let noted = self.journal_job_unheard(id);
+                self.recipe_copy_noted(id, noted);
                 return false;
             }
             std::thread::sleep(Duration::from_millis(5));
@@ -326,7 +329,8 @@ impl App {
         let copied = (job.view.files_total, job.view.bytes_total);
         for ev in job.handle.try_events() {
             if let JobEvent::Finished { report } = ev {
-                self.journal_job_end(id, &report, copied, false);
+                let record = self.journal_job_end(id, &report, copied, false);
+                self.recipe_copy_noted(id, record.is_some());
                 let (lines, ok) = quit_report(&report, kind);
                 clean &= ok;
                 for l in lines {
@@ -734,8 +738,9 @@ impl App {
         loop {
             if Instant::now() >= half {
                 self.cut_finder();
+                self.stop_remote_delete();
             }
-            // a running delete cannot be stopped (but for the Finder, on a
+            // a running delete here cannot be stopped (but for the Finder, on a
             // Mac): it is waited for, within the same limit, and its end is
             // taken in
             let waited = self.task_job.is_some() || self.journal_run.is_some();
@@ -763,10 +768,9 @@ impl App {
         }
     }
 
-    /// Stop the delete over SFTP that is under way, when there is one.
+    /// Stop the delete on a server that is under way, when there is one.
     pub(super) fn stop_remote_delete(&self) -> bool {
-        let Some(BgKind::RemoteDelete { stop: Some(s), .. }) = self.task.as_ref().map(|t| &t.kind)
-        else {
+        let Some(BgKind::RemoteDelete { stop: s, .. }) = self.task.as_ref().map(|t| &t.kind) else {
             return false;
         };
         s.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -923,8 +927,14 @@ impl App {
         if let Some(u) = self.under_quit.take() {
             self.dialog = u.dialog;
             let now = self.mono_ms();
-            if let Some((dialog, _)) = &mut self.dialog {
+            if let Some((dialog, act)) = &mut self.dialog {
                 dialog.shown_again(now);
+                // (it comes by itself once more)
+                if let PendingAction::RecipeConfirm(Some(guard))
+                | PendingAction::RecipeSudo(guard) = act
+                {
+                    *guard = update_glue::Unasked::new(now);
+                }
             }
             self.cmdline = u.cmdline;
             self.filter_input = u.filter;

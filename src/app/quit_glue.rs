@@ -216,7 +216,12 @@ impl App {
         if let Some(task) = self.task.as_ref().filter(|task| {
             !task_listed && (self.task_job.is_some() || task.kind.changes_something())
         }) {
-            out.push(row(BlockId::Task, task_name(&task.kind).into()));
+            let mut b = row(BlockId::Task, task_name(&task.kind).into());
+            if let BgKind::RemoteDelete { stop, .. } = &task.kind {
+                b.cancellable = true;
+                b.cancelling = stop.load(Ordering::Relaxed);
+            }
+            out.push(b);
         }
         let beside = [
             (self.pack.as_ref()).map(|j| {
@@ -503,6 +508,7 @@ impl App {
         if let Some(d) = &self.cleanup_delete {
             d.cancel();
         }
+        self.stop_remote_delete();
         self.stop_finder();
         self.stop_git_write();
         self.stop_plugin_action();
@@ -763,6 +769,19 @@ impl App {
             ));
         } else if self.any_listed() {
             keys.push(t("w 작업 목록", "w jobs"));
+        } else if (left.iter()).any(|b| b.id == BlockId::Task && b.cancellable) {
+            // a delete on a server is not in the job list; the panel's Esc
+            // stops it
+            head.push(match refused {
+                Refused::Quit { .. } => t(
+                    "기다리거나 X를 누르세요. 닫고 Esc를 누르면 삭제만 멈춥니다",
+                    "Wait, or press X. Close this and press Esc to stop only the delete",
+                ),
+                Refused::Update | Refused::Packages => t(
+                    "기다리세요. 닫고 Esc를 누르면 삭제가 멈춥니다",
+                    "Wait. Close this and press Esc to stop the delete",
+                ),
+            });
         } else {
             // (a hung one may never end by itself)
             head.push(match refused {

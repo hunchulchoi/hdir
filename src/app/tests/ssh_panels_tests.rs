@@ -26,6 +26,8 @@ pub(super) struct FakeSsh {
     home: Mutex<String>,
     /// What `ssh -G` names as the socket of a master.
     socket: Mutex<Option<PathBuf>>,
+    /// Tests give a delete that does not end here.
+    hangs: Mutex<Option<Arc<crate::testutil::FakeStreamCmd>>>,
     /// The times `ssh -G` was run.
     asked: Mutex<usize>,
 }
@@ -54,6 +56,7 @@ impl FakeSsh {
             home: Mutex::new("/home/choi".into()),
             socket: Mutex::new(None),
             asked: Mutex::new(0),
+            hangs: Mutex::new(None),
         })
     }
 }
@@ -159,11 +162,19 @@ impl Cmd for FakeSsh {
             },
         }
     }
-    /// Only the settings of hdir on the server come as a stream here.
+    /// Only the settings of hdir on the server and a delete come as a stream
+    /// here; `hangs`: the delete ends when it is killed.
     fn spawn_stream(&self, argv: &[OsString]) -> Result<crate::session::Stream, String> {
-        let asked = strs(argv).iter().any(|a| a.contains("visits.toml"));
-        (asked.then(|| crate::testutil::ended_stream(self.run(argv))))
-            .ok_or_else(|| "no stream".into())
+        let cmd = strs(argv).concat();
+        let cmd = crate::testutil::remote_cmd(&strs(argv)).map_or(cmd, str::to_string);
+        let delete = cmd.contains("rm -rf --");
+        if delete && let Some(hangs) = self.hangs.lock().unwrap().as_ref() {
+            self.calls.lock().unwrap().push(strs(argv));
+            return hangs.spawn_stream(argv);
+        }
+        ((delete || cmd.contains("visits.toml"))
+            .then(|| crate::testutil::ended_stream(self.run(argv))))
+        .ok_or_else(|| "no stream".into())
     }
     /// Answered as one `["pipe", from.., "|", to..]` argv (see
     /// `testutil::FakeCmd::run_pipe`).
@@ -1551,7 +1562,7 @@ fn remote_f8_confirm_runs_rm_rf_and_is_not_undoable() {
     press(&mut app, KeyCode::Char(' ')); // 한글 b.txt
     press(&mut app, KeyCode::F(8));
     answer_delete(&mut app);
-    assert_eq!(app.status.as_deref(), Some("영구 삭제 중…"));
+    assert_eq!(app.status.as_deref(), Some("영구 삭제 중… (Esc 취소)"));
     wait_idle(&mut app);
     wait_remote(&mut app);
     let rm: Vec<String> = cmds(&f)
@@ -1636,7 +1647,7 @@ fn remote_shift_f8_asks_the_red_two_button_question_that_defaults_to_cancel() {
         press(&mut app, KeyCode::Left);
         MS.with(|m| m.set(m.get() + 1000));
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.status.as_deref(), Some("영구 삭제 중…"));
+        assert_eq!(app.status.as_deref(), Some("영구 삭제 중… (Esc 취소)"));
         wait_idle(&mut app);
         wait_remote(&mut app);
         let rm = cmds(&f)
@@ -3560,7 +3571,7 @@ fn a_problem_on_another_host_or_this_computer_does_not_stop_a_remote_delete() {
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::F(8));
     answer_delete(&mut app);
-    assert_eq!(app.status.as_deref(), Some("영구 삭제 중…"));
+    assert_eq!(app.status.as_deref(), Some("영구 삭제 중… (Esc 취소)"));
     wait_idle(&mut app);
 }
 
@@ -4702,6 +4713,89 @@ fn journal_a_delete_on_a_server_still_running_as_hdir_ends_is_recorded() {
     let now = crate::clock::unix_secs(std::time::SystemTime::now());
     let got = crate::journal::read_report(cfg.path(), 30, now).entries;
     drop(release);
+    assert_eq!(got.len(), 1, "{got:?}");
+    let results: Vec<_> = got[0].items.iter().map(|i| i.result.as_str()).collect();
+    assert_eq!(results, [crate::journal::PARTIAL; 2]);
+}
+
+/// `a.txt` and `한글 b.txt` are being deleted on the server, which does not
+/// come to an end; the journal goes into the folder.
+fn deleting_for_ever() -> (
+    TempDir,
+    App,
+    Arc<FakeSsh>,
+    TempDir,
+    crate::testutil::FakeChild,
+) {
+    let (t, mut app, f) = env();
+    let cfg = tempfile::tempdir().unwrap();
+    app.config_dir = Some(cfg.path().to_path_buf());
+    let slow = crate::testutil::FakeStreamCmd::new();
+    let child = slow.child();
+    let started = slow.entered();
+    *f.hangs.lock().unwrap() = Some(slow);
+    connect_prod(&mut app);
+    for name in ["a.txt", "한글 b.txt"] {
+        cursor_to(&mut app, name);
+        press(&mut app, KeyCode::Char(' '));
+    }
+    press(&mut app, KeyCode::F(8));
+    answer_delete(&mut app);
+    (started.recv_timeout(Duration::from_secs(20))).expect("no stream");
+    (t, app, f, cfg, child)
+}
+
+#[test]
+fn remote_delete_is_stopped_by_esc() {
+    let (_t, mut app, _f, cfg, child) = deleting_for_ever();
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.status.as_deref(), Some("취소 중…"));
+    child.wait_killed();
+    wait_idle(&mut app);
+    wait_remote(&mut app);
+    let status = app.status.clone().unwrap_or_default();
+    assert_eq!(
+        status,
+        "삭제를 취소함: 2개 중 0개 지움 · 지우던 2개는 일부나 전부가 지워졌을 수 있음"
+    );
+    assert!(app.dialog.is_none(), "a cancel is no failure");
+    let got = journal_of(&mut app, &cfg);
+    assert_eq!(got.len(), 1, "{got:?}");
+    for i in &got[0].items {
+        assert_eq!(i.result, crate::journal::PARTIAL, "{i:?}");
+        assert_eq!(i.reason.as_deref(), Some("취소함"));
+    }
+}
+
+#[test]
+fn remote_delete_is_stopped_by_cancel_all_in_the_quit_window() {
+    let (_t, mut app, _f, _cfg, child) = deleting_for_ever();
+    perm_delete::use_fake_time(&mut app);
+    press(&mut app, KeyCode::F(10));
+    let shot = draw_text(&mut app, 100, 30);
+    let row = shot.lines().find(|l| l.contains("원격 삭제"));
+    let row = row.unwrap_or_else(|| panic!("no row: {shot}"));
+    assert!(!row.contains("취소할 수 없음"), "{row}");
+    assert!(!shot.contains("하나씩 취소할 수 없는"), "{shot}");
+    assert!(shot.contains("닫고 Esc를 누르면 삭제만 멈춥니다"), "{shot}");
+    press(&mut app, KeyCode::Char('x'));
+    perm_delete::later(crate::dialog::SETTLE_MS);
+    press(&mut app, KeyCode::Char('y'));
+    perm_delete::later(crate::dialog::SETTLE_MS);
+    press(&mut app, KeyCode::Enter);
+    child.wait_killed();
+    tick_until(&mut app, |a| !a.running);
+}
+
+/// hdir ends by force: the delete gets half of the time to end by itself, and
+/// is then stopped, so that what became of it is known.
+#[test]
+fn remote_delete_is_stopped_as_hdir_ends() {
+    let (_t, mut app, _f, cfg, child) = deleting_for_ever();
+    app.terminate();
+    app.quit_jobs(Duration::from_secs(2), &mut Vec::new());
+    child.wait_killed();
+    let got = journal_of(&mut app, &cfg);
     assert_eq!(got.len(), 1, "{got:?}");
     let results: Vec<_> = got[0].items.iter().map(|i| i.result.as_str()).collect();
     assert_eq!(results, [crate::journal::PARTIAL; 2]);

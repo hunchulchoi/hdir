@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use crate::i18n::t;
 use crate::recipe_exec::{Hands, Output, Went, perform};
 use crate::recipe_plan::{Found, look, same};
-use crate::recipe_run::{Came, Do, End, Next, Run, the_one};
+use crate::recipe_run::{Came, Do, End, Next, Run, State, the_one};
 
 /// Files of one folder that go to one folder of the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,10 +34,22 @@ pub enum Want {
     /// Open the window that follows this log, then [`Job::ran`]: 0, or why it
     /// did not open.
     Follow(Do),
+    /// Ask the person this, then [`Job::answered`].
+    Question(String),
     /// The step under way failed: [`Job::retry`], [`Job::skip`] or
     /// [`Job::give_up`].
     Asks,
     Over(End),
+}
+
+/// What became of a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fate {
+    Done,
+    /// Why it did not come to its end; what it did by then is not known.
+    Partly(String),
+    /// Why it did nothing.
+    Nothing(String),
 }
 
 /// How a worker ended.
@@ -54,6 +66,8 @@ enum Waits {
     Copy(VecDeque<Batch>, Option<OsString>),
     /// The app: the terminal, or the window of a log.
     Terminal,
+    /// The person.
+    Answer,
 }
 
 pub struct Job {
@@ -66,6 +80,11 @@ pub struct Job {
     cancel: Arc<AtomicBool>,
     what: Option<Do>,
     waits: Waits,
+    /// The step under way, or the one that failed, may have changed something
+    /// (also in an earlier try).
+    touched: bool,
+    /// Of the failed steps that were passed over, why they failed.
+    passed: Vec<(usize, Fate)>,
     /// What the app was told last of what it is to decide.
     told: Option<Want>,
 }
@@ -81,8 +100,50 @@ impl Job {
             cancel: Arc::default(),
             what: None,
             waits: Waits::Nothing,
+            touched: false,
+            passed: Vec::new(),
             told: None,
         }
+    }
+
+    /// What became of each step. `ended`: why the one under way does not come
+    /// to its end.
+    pub fn fates(&self, ended: &str) -> Vec<Fate> {
+        // (a password is asked for before anything is done)
+        let works = matches!(self.waits, Waits::Worker(_)) && self.acts();
+        let of = |(i, state): (usize, &State)| match state {
+            State::Done => Fate::Done,
+            State::Failed(why) => self.fate(self.touched, why.clone()),
+            State::Running => self.fate(self.touched || works, ended.into()),
+            State::Waiting if i == self.run.at() && self.touched => {
+                // (to be done again, and then the run was stopped)
+                let stopped = t("여기서 멈춤", "stopped here");
+                let why = if self.run.is_over() { stopped } else { ended };
+                Fate::Partly(why.into())
+            }
+            State::Waiting => Fate::Nothing(t("시작하지 않음", "not started").into()),
+            State::Skipped => {
+                let why = self.passed.iter().find(|(at, _)| *at == i);
+                why.map_or(Fate::Nothing(String::new()), |(_, fate)| fate.clone())
+            }
+        };
+        self.run.states().iter().enumerate().map(of).collect()
+    }
+
+    fn fate(&self, touched: bool, why: String) -> Fate {
+        match touched {
+            true => Fate::Partly(why),
+            false => Fate::Nothing(why),
+        }
+    }
+
+    /// The step is a command, a service or a container: once it began, it may
+    /// have changed something. (Of a copy the app hands back what was sent.)
+    fn acts(&self) -> bool {
+        matches!(
+            self.what,
+            Some(Do::Run { .. } | Do::Service { .. } | Do::Docker { .. })
+        )
     }
 
     /// A new connection, say.
@@ -102,7 +163,7 @@ impl Job {
     /// is told once.
     pub fn tick(&mut self) -> Option<Want> {
         match &mut self.waits {
-            Waits::Copy(..) | Waits::Terminal => return None,
+            Waits::Copy(..) | Waits::Terminal | Waits::Answer => return None,
             Waits::Nothing => {}
             Waits::Worker(rx) => {
                 let did = match rx.try_recv() {
@@ -138,6 +199,10 @@ impl Job {
             self.waits = Waits::Terminal;
             return Some(Want::Follow(what));
         }
+        if let Do::Confirm(text) = what {
+            self.waits = Waits::Answer;
+            return Some(Want::Question(text));
+        }
         let (hands, out) = (self.hands.clone(), self.out.clone());
         let cancel = Arc::clone(&self.cancel);
         let (tx, rx) = sync_channel(1);
@@ -145,7 +210,7 @@ impl Job {
         let work = move || {
             let moved = (!what.is_here()).then(|| hands.moved()).flatten();
             let did = match (&what, moved) {
-                (_, Some(why)) => Did::Went(Went::Failed(why)),
+                (_, Some(why)) => Did::Went(Went::NotRun(why)),
                 (Do::Copy { .. }, _) => Did::Files(files(&what, &hands, &cancel)),
                 _ => Did::Went(perform(&what, &hands, &cancel, &out)),
             };
@@ -161,13 +226,18 @@ impl Job {
 
     fn came(&mut self, how: Came) {
         self.waits = Waits::Nothing;
+        self.touched &= matches!(how, Came::Failed(_));
         self.run.came(self.run.at(), how);
     }
 
     fn did(&mut self, did: Did) -> Option<Want> {
         match did {
             Did::Went(Went::Done) => self.came(Came::Done { file: None }),
-            Did::Went(Went::Failed(why)) | Did::Files(Err(why)) => self.came(Came::Failed(why)),
+            Did::Went(Went::Failed(why)) => {
+                self.touched |= self.acts();
+                self.came(Came::Failed(why));
+            }
+            Did::Went(Went::NotRun(why)) | Did::Files(Err(why)) => self.came(Came::Failed(why)),
             // (ended while the worker was at it: nobody waits for `sudo`)
             Did::Went(Went::Terminal(_)) if self.cancel.load(Ordering::Relaxed) => {
                 self.came(Came::Failed(crate::session::cancelled_msg().into()));
@@ -208,6 +278,11 @@ impl Job {
         Some(Want::Copy(batch))
     }
 
+    /// Something of the copy under way is on the server, however it ends.
+    pub fn sent_some(&mut self) {
+        self.touched |= matches!(self.waits, Waits::Copy(..));
+    }
+
     /// How the copy that was asked for ended. What there is to do next comes
     /// from [`Job::tick`], or, with more folders to send, from here.
     pub fn copied(&mut self, how: Result<(), String>) -> Option<Want> {
@@ -219,7 +294,10 @@ impl Job {
             }
         };
         match how {
-            Ok(()) => self.send(rest, file),
+            Ok(()) => {
+                self.touched = true;
+                self.send(rest, file)
+            }
             Err(why) => {
                 self.came(Came::Failed(why));
                 None
@@ -233,11 +311,33 @@ impl Job {
         if !matches!(self.waits, Waits::Terminal) {
             return;
         }
-        self.came(match how {
+        let how = match how {
             Ok(0) => Came::Done { file: None },
-            Ok(code) => Came::Failed(crate::tr!("종료 코드 {code}", "exit code {code}")),
+            Ok(code) => {
+                self.touched = true;
+                Came::Failed(crate::tr!("종료 코드 {code}", "exit code {code}"))
+            }
             Err(why) => Came::Failed(why),
-        });
+        };
+        self.came(how);
+    }
+
+    /// Whether the person has a question to answer before it goes on.
+    pub fn is_asking(&self) -> bool {
+        matches!(self.waits, Waits::Answer)
+    }
+
+    /// The answer to a [`Want::Question`]; `false`: the run ends before it.
+    pub fn answered(&mut self, yes: bool) {
+        if !self.is_asking() {
+            return;
+        }
+        if yes {
+            self.came(Came::Done { file: None });
+        } else {
+            self.waits = Waits::Nothing;
+            self.run.refuse();
+        }
     }
 
     /// What waits for the terminal is looked at once more by the worker: it
@@ -257,6 +357,12 @@ impl Job {
 
     pub fn skip(&mut self) {
         self.told = None;
+        let at = self.run.at();
+        if let Some(State::Failed(why)) = self.run.states().get(at) {
+            let why = crate::tr!("{why} (건너뜀)", "{why} (passed over)");
+            self.passed.push((at, self.fate(self.touched, why)));
+        }
+        self.touched = false;
         self.run.skip();
     }
 

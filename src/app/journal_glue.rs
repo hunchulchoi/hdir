@@ -151,15 +151,11 @@ fn names_in<'a>(line: &'a str, mut tell: impl FnMut(&'a str)) {
     }
 }
 
-/// How a line may tell of `path`: by its name, in full, or by a long name
-/// without its middle.
+/// How a line may tell of `path`: by its name, in full, or by the name as a
+/// failure has it.
 fn told_as(path: &Path) -> [Cow<'_, str>; 3] {
     let name = name_of(path).to_string_lossy();
-    let short = match name.len() {
-        // (a name is never wider than it has bytes)
-        0..=80 => name.clone(),
-        _ => crate::fs_ops::short_name(&name).into(),
-    };
+    let short = crate::fs_ops::short_name(&name).into();
     [name, crate::platform::shown(path).into(), short]
 }
 
@@ -478,10 +474,10 @@ impl App {
     }
 
     /// hdir ends and the job `id` is still running.
-    pub(super) fn journal_job_unheard(&mut self, id: JobId) {
-        if let Some(plan) = self.journal_job.take_if(|p| p.id == id) {
-            self.journal_unknown(&plan, hdir_ended(), false);
-        }
+    /// Whether it is in the journal.
+    pub(super) fn journal_job_unheard(&mut self, id: JobId) -> bool {
+        let plan = self.journal_job.take_if(|p| p.id == id);
+        plan.is_some_and(|plan| self.journal_unknown(&plan, hdir_ended(), false).is_some())
     }
 
     /// What became of the delete `id` to the trash is not known.

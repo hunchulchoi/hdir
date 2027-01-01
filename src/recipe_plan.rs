@@ -138,8 +138,8 @@ impl Values {
         Ok(out)
     }
 
-    /// `text` as the whole name of a service.
-    pub fn unit(&self, text: &Template) -> Result<String, No> {
+    /// `text` with the values in it, only to be shown.
+    pub fn said(&self, text: &Template) -> Result<String, No> {
         let mut out = String::new();
         for part in &text.0 {
             match part {
@@ -147,7 +147,26 @@ impl Values {
                 Part::Var(v) => out.push_str(&self.get(v)?.to_string_lossy()),
             }
         }
-        let unit = crate::recipes::unit_name(&out);
+        Ok(out)
+    }
+
+    /// `text` as the name of a container.
+    pub fn container(&self, text: &Template) -> Result<String, No> {
+        let name = self.said(text)?;
+        if crate::recipes::is_container(&name) {
+            return Ok(name);
+        }
+        // (without it, as below)
+        let why = t(
+            "값을 넣은 이름이 컨테이너 이름이 아님",
+            "with its values this is not the name of a container",
+        );
+        Err(No::Never(why.into()))
+    }
+
+    /// `text` as the whole name of a service.
+    pub fn unit(&self, text: &Template) -> Result<String, No> {
+        let unit = crate::recipes::unit_name(&self.said(text)?);
         if crate::services::valid_unit(&unit) {
             Ok(unit)
         } else {

@@ -6,6 +6,20 @@
 # the same one in English with "en: ". Only what a user notices, short.
 # (src/changes.rs reads it; its tests want an entry for the version in Cargo.toml)
 
+## 0.1.71
+ko: 작업 저널(\ x J): hdir에서 한 복사, 이동, 삭제, 이름 변경, 새 폴더·파일을 30일 동안 이 컴퓨터에만 기록합니다. o를 누르면 그 항목이 있는 폴더로 갑니다.
+en: Journal (\ x J): copies, moves, deletes, renames, new folders and files, kept 30 days here only. o goes to where an item is now.
+ko: 배포 레시피를 실행한 것도 저널에 단계별 결과와 함께 남습니다. 명령과 출력은 적지 않습니다. 끄기: journal = false
+en: The run of a deploy recipe is in the journal too, with how each step ended, without commands and output. Off: journal = false
+ko: 서버에서 큰 폴더를 지울 때 30초 뒤에 실패로 나오지 않습니다. Esc를 누르거나 hdir을 끝내면 서버의 삭제도 멈춥니다.
+en: Deleting a big folder on a server no longer fails after 30 seconds. Esc, or quitting hdir, stops it on the server too.
+ko: 서버에서 옮길 때(F6) 원본을 지우는 중에도 Esc로 멈출 수 있고, 덜 지워진 원본이 어디 있는지 알려 줍니다.
+en: A move from a server (F6) can be stopped with Esc also while it deletes the source; you are told where the rest of it is.
+ko: 배포 레시피에 두 단계가 생겼습니다. docker: 컨테이너 재시작(start, stop, restart). confirm: 중간에 묻고 "계속"이라고 해야 이어서 합니다.
+en: Two new steps for deploy recipes: docker restarts a container (start, stop, restart), confirm asks in between and goes on after a yes.
+ko: 레시피가 답을 기다리면 창을 닫아도 맨 아랫줄에 보입니다. 저절로 뜬 질문은 다른 일로 치던 키를 답으로 받지 않습니다.
+en: A recipe that waits for an answer is told in the bottom line. A question that comes by itself does not take keys typed for the files.
+
 ## 0.1.70
 ko: 배포 레시피(\ x D): 파일 올리기, 명령, 서비스 재시작, 확인, 로그 보기를 적어 두고 확인 한 번으로 실행합니다. 실패하면 멈추고 묻습니다.
 en: Deploy recipes (\ x D): copy, commands, service restart, checks and a log, run in order after one question. A failure stops and asks.

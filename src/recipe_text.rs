@@ -131,13 +131,47 @@ fn names(files: &[Found]) -> String {
 
 /// What kind of step it is: nothing of what is written in it.
 pub fn step_word(step: &Step) -> &'static str {
+    key_word(step_key(step)).unwrap_or_default()
+}
+
+/// The same as it is written into the journal.
+pub fn step_key(step: &Step) -> &'static str {
     match step {
-        Step::Copy { .. } => t("올리기", "send"),
-        Step::Run { place: at, .. } => place(*at),
-        Step::Service { .. } => t("서비스", "service"),
-        Step::Check { .. } => t("확인", "check"),
-        Step::Log(..) => t("로그", "log"),
+        Step::Copy { .. } => "copy",
+        Step::Run { place, .. } => match place {
+            Place::Local => "run_here",
+            Place::Remote => "run",
+        },
+        Step::Service { .. } => "service",
+        Step::Docker { .. } => "docker",
+        Step::Check { .. } => "check",
+        Step::Confirm(_) => "confirm",
+        Step::Log(..) => "log",
     }
+}
+
+/// The word for a [`step_key`].
+pub fn key_word(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "copy" => t("올리기", "send"),
+        "run_here" => place(Place::Local),
+        "run" => place(Place::Remote),
+        "service" => t("서비스", "service"),
+        "docker" => t("컨테이너", "container"),
+        "check" => t("확인", "check"),
+        "confirm" => t("묻기", "ask"),
+        "log" => t("로그", "log"),
+        _ => return None,
+    })
+}
+
+/// What a recipe calls an action on a container.
+fn docker_word(op: crate::docker::Op) -> &'static str {
+    let words = crate::recipes::DOCKER_OPS;
+    words
+        .iter()
+        .find(|(_, o)| *o == op)
+        .map_or("", |(word, _)| word)
 }
 
 /// `step` in one line, with the values where they are known.
@@ -164,6 +198,20 @@ pub fn step_line(step: &Step, planned: Option<&Planned>) -> String {
                 _ => written(unit),
             };
             format!("{} {unit} {}", t("서비스", "service"), op.word())
+        }
+        Step::Docker { name, op } => {
+            let name = match known {
+                Some(Do::Docker { name, .. }) => name.clone(),
+                _ => written(name),
+            };
+            format!("{} {name} {}", t("컨테이너", "container"), docker_word(*op))
+        }
+        Step::Confirm(text) => {
+            let text = match known {
+                Some(Do::Confirm(text)) => text.clone(),
+                _ => written(text),
+            };
+            format!("{}: {text}", t("묻기", "ask"))
         }
         Step::Check { check, .. } => {
             let what = match (check, known) {
@@ -271,7 +319,7 @@ fn step_rows(step: &Step, planned: Option<&Planned>, out: &mut Vec<Row>) {
             );
             limit(text, out);
         }
-        Step::Log(_) => {}
+        Step::Docker { .. } | Step::Confirm(_) | Step::Log(_) => {}
     }
 }
 

@@ -18,8 +18,9 @@ use crate::ports::Proto;
 use crate::recipe_plan::{end_of, remote_script, url_command};
 use crate::recipe_run::Do;
 use crate::recipes::{Place, time_text};
-use crate::services_run::{self, Answer, Transport};
-use crate::session::{RemoteSession, Stream, StreamHandle};
+use crate::services::Plan;
+use crate::services_run::{self, Transport};
+use crate::session::{RemoteSession, SessionError, Stream, StreamHandle};
 
 /// How many lines of the output are kept.
 pub const MAX_LINES: usize = 200;
@@ -77,6 +78,7 @@ impl Output {
 pub struct Hands {
     pub session: Arc<RemoteSession>,
     pub services: Arc<dyn Transport>,
+    pub docker: Arc<dyn crate::docker_run::Transport>,
     /// Where a command on this computer starts.
     pub base: PathBuf,
     /// What runs it.
@@ -111,6 +113,8 @@ impl Hands {
 pub enum Went {
     Done,
     Failed(String),
+    /// It could not be started: nothing was done.
+    NotRun(String),
     /// `sudo` may ask for a password: to be run on the terminal, and its exit
     /// code is how the step went.
     Terminal(Vec<OsString>),
@@ -453,10 +457,53 @@ fn port_is_open(port: u16, hands: &Hands, left: Duration, cancel: &AtomicBool) -
     }
 }
 
+/// `op` on the container `name`. By its id, as the Docker window does it: the
+/// name is looked up, never given to docker, which would take the beginning
+/// of an id for one too.
+fn container(
+    hands: &Hands,
+    name: &str,
+    op: crate::docker::Op,
+    cancel: &AtomicBool,
+    out: &Output,
+) -> Went {
+    let docker = &*hands.docker;
+    let list = match crate::docker_run::fetch(docker, cancel) {
+        Ok(list) => list,
+        Err(e) => return Went::NotRun(e.message(docker.asked_program().as_deref())),
+    };
+    if cancel.load(Ordering::Relaxed) {
+        return Went::NotRun(crate::session::cancelled_msg().into());
+    }
+    // (a linked one has several names)
+    let is_it = |c: &&crate::docker::Container| c.name.split(',').any(|n| n.trim() == name);
+    let Some(it) = list.containers.iter().find(is_it) else {
+        // (without the name: a value may be in it, and this is written down)
+        let why = t(
+            "그 이름의 컨테이너가 없음",
+            "there is no container of that name",
+        );
+        return Went::NotRun(why.into());
+    };
+    if !hands.session.is_alive() {
+        return Went::NotRun(SessionError::Disconnected.message());
+    }
+    match crate::docker_run::run_op(docker, op, &it.id, cancel) {
+        Ok(said) => {
+            if !said.is_empty() {
+                out.push(said.as_bytes());
+            }
+            Went::Done
+        }
+        Err(why) => Went::Failed(why),
+    }
+}
+
 /// Do `what`, until `cancel` is set.
 pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> Went {
     match what {
-        Do::Copy { .. } | Do::LogUnit { .. } | Do::LogPath(_) => Went::NotHere,
+        Do::Copy { .. } | Do::Confirm(_) | Do::LogUnit { .. } | Do::LogPath(_) => Went::NotHere,
+        Do::Docker { name, op } => container(hands, name, *op, cancel, out),
         Do::Run {
             command,
             place,
@@ -469,23 +516,31 @@ pub fn perform(what: &Do, hands: &Hands, cancel: &AtomicBool, out: &Output) -> W
             };
             match ended.map(|e| failure(e, *timeout)) {
                 Ok(None) => Went::Done,
-                Ok(Some(why)) | Err(why) => Went::Failed(why),
+                Ok(Some(why)) => Went::Failed(why),
+                Err(why) => Went::NotRun(why),
             }
         }
         Do::Service { unit, op, scope } => {
-            match services_run::run_op(&*hands.services, *op, *scope, unit, cancel) {
-                Ok(Answer::Done(said)) => {
-                    if !said.is_empty() {
-                        out.push(said.as_bytes());
+            if !hands.session.is_alive() {
+                return Went::NotRun(SessionError::Disconnected.message());
+            }
+            let services = &*hands.services;
+            match services_run::prepare(services, *op, *scope, unit, cancel) {
+                Ok(Plan::Worker(argv)) => match services_run::carry_out(services, &argv, cancel) {
+                    Ok(said) => {
+                        if !said.is_empty() {
+                            out.push(said.as_bytes());
+                        }
+                        Went::Done
                     }
-                    Went::Done
-                }
-                // (what the answer has is a command for the server)
-                Ok(Answer::NeedsTerminal(argv)) => match hands.services.tty_argv(&argv) {
-                    Ok(argv) => Went::Terminal(argv),
                     Err(why) => Went::Failed(why),
                 },
-                Err(why) => Went::Failed(why),
+                // (it is a command for the server)
+                Ok(Plan::Terminal(argv)) => match services.tty_argv(&argv) {
+                    Ok(argv) => Went::Terminal(argv),
+                    Err(why) => Went::NotRun(why),
+                },
+                Err(why) => Went::NotRun(why),
             }
         }
         Do::CheckCommand {

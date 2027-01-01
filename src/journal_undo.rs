@@ -69,6 +69,7 @@ pub enum Cannot {
     Copy,
     Permanent,
     Server,
+    Recipe,
     AlreadyUndone,
     Nothing,
 }
@@ -143,6 +144,10 @@ impl Cannot {
             Cannot::Permanent => t(
                 "영구 삭제는 되돌릴 수 없음",
                 "A permanent delete cannot be undone",
+            ),
+            Cannot::Recipe => t(
+                "배포 레시피 실행은 되돌릴 수 없음",
+                "The run of a deploy recipe cannot be undone",
             ),
             Cannot::Server => t(
                 "서버에서 한 작업은 되돌릴 수 없음",
@@ -466,7 +471,7 @@ pub fn run_with(
                 }
             }
         }
-        Op::Copy | Op::Delete => {}
+        Op::Copy | Op::Delete | Op::Recipe => {}
     }
     ran
 }
@@ -549,6 +554,8 @@ pub fn cannot(entry: &Entry) -> Option<Cannot> {
     match entry.op {
         Op::Copy => Some(Cannot::Copy),
         Op::Delete => Some(Cannot::Permanent),
+        // (a recipe that copies has records of its own for what it copied)
+        Op::Recipe => Some(Cannot::Recipe),
         _ if remote(&entry.src) || remote(&entry.dst) => Some(Cannot::Server),
         _ if entry.back() == Back::Yes => Some(Cannot::AlreadyUndone),
         _ if !entry.wrote() => Some(Cannot::Nothing),

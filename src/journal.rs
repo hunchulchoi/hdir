@@ -198,6 +198,13 @@ pub struct Item {
     pub overwritten: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// The number of the step, of a recipe; its kind is then the name
+    /// ([`crate::recipe_text::step_key`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<usize>,
+    /// Nothing can take it back: a command, a service.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_undo: bool,
 }
 
 impl Item {
@@ -234,6 +241,9 @@ pub enum Op {
     BatchRename,
     Mkdir,
     NewFile,
+    /// A deploy recipe that was run; its items are its steps. The files it
+    /// copied have records of their own.
+    Recipe,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +254,9 @@ pub struct Entry {
     #[serde(default)]
     pub version: String,
     pub op: Op,
+    /// The name of the recipe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<Stored>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub src: Option<Place>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,7 +379,7 @@ impl Entry {
             Op::Copy | Op::Move => (item.to_dir.as_ref().or(there), &item.name),
             Op::Rename | Op::BatchRename => (item.to_dir.as_ref().or(here), item.to.as_ref()?),
             Op::Mkdir | Op::NewFile => (there, &item.name),
-            Op::Trash | Op::Delete => return None,
+            Op::Trash | Op::Delete | Op::Recipe => return None,
         };
         Some(under(Some(dir?), name))
     }

@@ -548,6 +548,7 @@ pub fn op_word(op: Op) -> &'static str {
         Op::BatchRename => t("일괄 이름 변경", "Batch rename"),
         Op::Mkdir => t("새 폴더", "New folder"),
         Op::NewFile => t("새 파일", "New file"),
+        Op::Recipe => t("레시피", "Recipe"),
     }
 }
 
@@ -564,6 +565,11 @@ fn forever(e: &Entry) -> Option<&'static str> {
     (e.op == Op::Delete).then(|| t("영구 삭제", "deleted for good"))
 }
 
+/// Said of a step that nothing takes back.
+fn no_undo() -> &'static str {
+    t("되돌릴 수 없음", "cannot undo")
+}
+
 fn failure(e: &Entry) -> Option<&'static str> {
     e.failed_some().then(|| t("일부 실패", "partly failed"))
 }
@@ -575,9 +581,29 @@ fn count(n: usize) -> String {
     }
 }
 
+fn steps(n: usize) -> String {
+    match n {
+        1 => t("단계 1개", "1 step").into(),
+        n => crate::tr!("단계 {n}개", "{n} steps"),
+    }
+}
+
+/// The name of an item: of a step its number and kind.
+fn name_of(i: &Item) -> String {
+    let name = i.name.shown();
+    match i.step {
+        Some(n) => {
+            let word = crate::recipe_text::key_word(&name).unwrap_or(&name);
+            crate::tr!("{n}단계 {word}", "step {n}, {word}")
+        }
+        None => name,
+    }
+}
+
 fn folder(place: &Place, dir: Option<&journal::Stored>) -> String {
     let dir = dir.unwrap_or(&place.dir).shown();
     match &place.host {
+        Some(host) if dir.is_empty() => sanitize(host),
         Some(host) => format!("{}:{dir}", sanitize(host)),
         None => dir,
     }
@@ -585,6 +611,9 @@ fn folder(place: &Place, dir: Option<&journal::Stored>) -> String {
 
 /// What it was done to: the first item, and how many more there are.
 fn what(e: &Entry) -> (String, String) {
+    if let Some(title) = &e.title {
+        return (title.shown(), format!(" · {}", steps(e.count())));
+    }
     let Some(first) = e.items.first() else {
         return (count(e.count()), String::new());
     };
@@ -604,7 +633,7 @@ fn whither(e: &Entry) -> (&'static str, String) {
     }
     let to_dir = first.and_then(|i| i.to_dir.as_ref());
     match (e.op, &e.dst, &e.src) {
-        (Op::Copy | Op::Move, Some(dst), _) => (" → ", folder(dst, to_dir)),
+        (Op::Copy | Op::Move | Op::Recipe, Some(dst), _) => (" → ", folder(dst, to_dir)),
         (_, Some(at), _) | (_, None, Some(at)) => (" · ", folder(at, None)),
         _ => ("", String::new()),
     }
@@ -616,14 +645,24 @@ const PLACE_MIN: usize = 8;
 /// The columns [`story`] needs to say what a record is about.
 fn story_needs(e: &Entry) -> usize {
     let ((name, more), (sign, place)) = (what(e), whither(e));
-    name.width().min(24) + more.width() + sign.width() + place.width().min(PLACE_MIN)
+    // (the number of a recipe's steps is left out first: it asks for no room)
+    let more = match e.title {
+        Some(_) => 0,
+        None => more.width(),
+    };
+    name.width().min(24) + more + sign.width() + place.width().min(PLACE_MIN)
 }
 
 /// [`what`] and [`whither`] in at most `room` columns, as far as that goes:
 /// both are cut in their middle, the name is given the better half, and the
 /// place is left out where next to nothing of it would be seen.
 fn story(e: &Entry, room: usize) -> String {
-    let ((name, more), (sign, place)) = (what(e), whither(e));
+    let ((name, mut more), (sign, place)) = (what(e), whither(e));
+    // (which recipe it was, and where, says more than its number of steps)
+    let beside = sign.width() + place.width().min(PLACE_MIN);
+    if e.title.is_some() && name.width() + more.width() + beside > room {
+        more.clear();
+    }
     // (of several renamed ones the first is shown with its new name)
     let (more, tail) = match e.op {
         Op::BatchRename => (String::new(), more),
@@ -677,11 +716,12 @@ fn search_text(e: &Entry) -> String {
     #[cfg(test)]
     TEXTS.with(|n| n.set(n.get() + 1));
     let mut out = vec![op_word(e.op).to_string()];
+    out.extend(e.title.as_ref().map(journal::Stored::shown));
     for place in [&e.src, &e.dst].into_iter().flatten() {
         out.push(folder(place, None));
     }
     for i in &e.items {
-        out.push(i.name.shown());
+        out.push(name_of(i));
         for s in [&i.to, &i.dir, &i.to_dir].into_iter().flatten() {
             out.push(s.shown());
         }
@@ -702,7 +742,7 @@ fn day_heading(day: Option<i64>, today: i64) -> String {
 fn item_line(e: &Entry, i: &Item) -> String {
     let remote = e.src.as_ref().is_some_and(|p| p.kind == "remote");
     let mut name = i.dir.as_ref().map_or_else(
-        || i.name.shown(),
+        || name_of(i),
         |d| {
             let dir: PathBuf = d.os().into();
             let path = crate::clipboard::full_path(&dir, &i.name.os(), remote);
@@ -734,6 +774,9 @@ fn item_line(e: &Entry, i: &Item) -> String {
     if i.merged {
         out.push_str(t("  있던 폴더에 합침", "  merged into a folder"));
     }
+    if i.no_undo {
+        out.push_str(&format!("  {}", no_undo()));
+    }
     if let Some(reason) = &i.reason {
         out.push_str(&format!(
             "  {}",
@@ -750,7 +793,10 @@ fn head(e: &Entry, today: i64, undo: State) -> Vec<String> {
         "{} {at} · {} · {}",
         day_heading(day_of(&e.ts), today),
         op_word(e.op),
-        count(e.count())
+        match &e.title {
+            Some(title) => format!("{} · {}", title.shown(), steps(e.count())),
+            None => count(e.count()),
+        }
     )];
     if let Some(src) = &e.src {
         out.push(format!("{}: {}", t("원래", "From"), folder(src, None)));

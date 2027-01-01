@@ -519,3 +519,19 @@ fn journal_undo_a_name_left_half_way_is_kept() {
     assert_eq!(items[1].result, crate::journal::FAILED);
     assert_eq!(items[1].at, Some(Stored::of(p(".hdir-tmp-1-0-a"))));
 }
+
+/// A recipe's run: commands and services, on a server, whose copies have
+/// records of their own. Nothing of it is undone from here.
+#[test]
+fn journal_undo_a_recipe_run_cannot_be_undone() {
+    let mut step = Item::new("run_here", None);
+    step.step = Some(1);
+    step.no_undo = true;
+    let mut e = Entry::new(Op::Recipe);
+    e.title = Some(Stored::of("배포"));
+    e.dst = Some(Place::new(Some("web-1"), Path::new("")));
+    e.items = vec![step, Item::new("check", None)];
+    assert_eq!(cannot(&e), Some(Cannot::Recipe));
+    assert_eq!(state(&e, true), State::Cannot);
+    assert_eq!(state(&e, false), State::Cannot);
+}

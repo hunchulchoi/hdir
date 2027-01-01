@@ -653,3 +653,100 @@ fn journal_view_a_trash_record_without_a_trash_view_points_to_finder() {
         "{screen:#?}"
     );
 }
+
+/// Two steps, the second failed.
+fn recipe() -> Entry {
+    let mut e = record(
+        1,
+        "2026-12-31T10:20:30+09:00",
+        Op::Recipe,
+        &[("run_here", true), ("check", false)],
+    );
+    e.title = Some(journal::Stored::of("배포\u{1b}[31m"));
+    e.src = None;
+    e.dst = Some(Place::new(Some("web-1"), Path::new("")));
+    for (n, i) in e.items.iter_mut().enumerate() {
+        i.step = Some(n + 1);
+    }
+    e.items[0].no_undo = true;
+    e
+}
+
+#[test]
+fn journal_view_a_recipe_shows_its_name_its_server_and_its_steps() {
+    let e = recipe();
+    assert_eq!(
+        row(&e, 100, false).trim(),
+        "10:20 레시피 배포?[31m · 단계 2개 → web-1  [되돌릴 수 없음 · 일부 실패]"
+    );
+    assert_eq!(
+        one_line(&e, false),
+        "2026-12-31 10:20:30+09:00 레시피 배포?[31m · 단계 2개 → web-1 [되돌릴 수 없음 · 일부 실패]"
+    );
+    let first = item_line(&e, &e.items[0]);
+    assert_eq!(first, "됨    1단계 이 컴퓨터에서 실행  되돌릴 수 없음");
+    assert_eq!(item_line(&e, &e.items[1]), "실패  2단계 확인  권한 없음");
+    let head = head(&e, today_is(), crate::journal_undo::state(&e, false));
+    assert!(
+        head[0].ends_with("레시피 · 배포?[31m · 단계 2개"),
+        "{head:?}"
+    );
+    assert_eq!(head[1], "대상: web-1");
+    for i in &e.items {
+        assert_eq!(goto_of(&e, i), Goto::Unknown);
+    }
+    with_lang(Lang::En, || {
+        assert_eq!(
+            row(&e, 100, false).trim(),
+            "10:20 Recipe 배포?[31m · 2 steps → web-1  [cannot undo · partly failed]"
+        );
+        let first = item_line(&e, &e.items[0]);
+        assert_eq!(first, "ok      step 1, run here  cannot undo");
+    });
+}
+
+#[test]
+fn journal_view_a_recipe_is_found_by_its_name_and_its_steps() {
+    let mut p = pane();
+    let mut entries = four();
+    entries.push(recipe());
+    p.show(Report {
+        entries,
+        ..Report::default()
+    });
+    for word in ["배포", "확인", "레시피", "web-1"] {
+        press(&mut p, KeyCode::Char('/'));
+        for c in word.chars() {
+            press(&mut p, KeyCode::Char(c));
+        }
+        press(&mut p, KeyCode::Enter);
+        let screen = draw(&mut p, 100, 20).join("\n");
+        assert!(
+            screen.contains("단계 2개") && !screen.contains("old.log"),
+            "{word}: {screen}"
+        );
+        press(&mut p, KeyCode::Esc);
+    }
+}
+
+/// Where there is no room for all, that it cannot be undone goes first, then
+/// how many steps it has.
+#[test]
+fn journal_view_a_recipe_in_a_narrow_window_keeps_its_name() {
+    let mut e = recipe();
+    e.title = Some(journal::Stored::of("nightly-build"));
+    let of = |width| row(&e, width, false).trim().to_string();
+    assert_eq!(
+        of(70),
+        "10:20 레시피 nightly-build → web-1  [되돌릴 수 없음 · 일부 실패]"
+    );
+    assert_eq!(
+        of(60),
+        "10:20 레시피 nightly-build → web-1  [되돌릴 수 없음]"
+    );
+    let narrow = of(48);
+    assert!(
+        narrow.contains('…') && narrow.ends_with("→ web-1  [되돌릴 수 없음]"),
+        "{narrow}"
+    );
+}

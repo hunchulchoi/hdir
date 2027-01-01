@@ -636,7 +636,7 @@ impl App {
                 },
                 Some(BgResult::RemoteDelete(res)),
             ) => {
-                let cancelled = stop.is_some_and(|s| s.load(Ordering::SeqCst));
+                let cancelled = stop.load(Ordering::SeqCst);
                 self.journal_deleted(res.as_ref().err().map(String::as_str), cancelled);
                 self.disk_changed();
                 // Even a failed rm -rf may have removed some of the items.

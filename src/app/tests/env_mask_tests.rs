@@ -1096,8 +1096,12 @@ fn content_search_reload_mask_env_hides_open_hits_and_preview_immediately() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(app.settings.mask_env);
-    // Preview is cleared immediately and open hit snippet is masked right away
-    assert!(app.search.as_ref().unwrap().preview().is_none());
+    // The old preview is gone at once and the open hit is masked right away.
+    // (On a slow machine the new search has one of its own by now.)
+    if let Some(w) = app.search.as_ref().unwrap().preview() {
+        let text = w.lines.join("\n");
+        assert!(!text.contains("fake_super_secret_token_123"), "{text}");
+    }
     let immediate = draw_text(&mut app, 140, 30);
     assert!(
         !immediate.contains("fake_super_secret_token_123"),

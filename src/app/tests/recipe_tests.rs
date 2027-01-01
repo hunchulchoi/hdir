@@ -4,6 +4,7 @@
 
 use super::super::recipe_glue::Running;
 use super::*;
+use crate::i18n::Lang;
 use crate::remote::RemoteOs;
 use crate::testutil::{FakeCmd, fail, ok, session};
 use crate::toolwin::Kind;
@@ -269,6 +270,162 @@ fn a_recipe_runs_to_its_end_after_a_yes() {
     });
     press(&mut e.app, KeyCode::Enter);
     planned(&mut e.app);
+}
+
+/// The records of the journal, newest first.
+fn journal(e: &mut Env) -> Vec<crate::journal::Entry> {
+    assert!(e.app.flush_journal(Duration::from_secs(600)));
+    let now = crate::clock::unix_secs(std::time::SystemTime::now());
+    crate::journal::read_report(e.cfg.path(), 30, now).entries
+}
+
+/// Each step of a record: its number and kind, what became of it, why.
+fn steps(of: &crate::journal::Entry) -> Vec<(String, &str, &str)> {
+    (of.items.iter().zip(ends(of)))
+        .map(|(i, (end, why))| {
+            let n = i.step.unwrap_or_default();
+            (format!("{n} {}", i.name.shown()), end, why)
+        })
+        .collect()
+}
+
+/// The only record of the journal.
+#[track_caller]
+fn the_record(e: &mut Env) -> crate::journal::Entry {
+    let mut got = journal(e);
+    assert_eq!(got.len(), 1, "{got:#?}");
+    got.remove(0)
+}
+
+fn ends(of: &crate::journal::Entry) -> Vec<(&str, &str)> {
+    (of.items.iter())
+        .map(|i| (i.result.as_str(), i.reason.as_deref().unwrap_or_default()))
+        .collect()
+}
+
+#[test]
+fn journal_a_recipe_is_one_record_with_its_steps() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    over(&mut e.app);
+    let got = the_record(&mut e);
+    assert_eq!(got.op, crate::journal::Op::Recipe);
+    assert_eq!(got.title.as_ref().unwrap().shown(), "app");
+    let to = got.dst.as_ref().and_then(|p| p.host.as_deref());
+    assert_eq!(to, Some("prod-web"));
+    let want = [("1 run_here", "ok", ""), ("2 service", "ok", "")];
+    assert_eq!(steps(&got), want.map(|(n, r, w)| (n.to_string(), r, w)));
+    assert!(got.items.iter().all(|i| i.no_undo), "{got:#?}");
+    // neither the command nor what it said
+    let text = fs::read_to_string(crate::journal::file(e.cfg.path())).unwrap();
+    assert!(!text.contains("echo") && !text.contains("built"), "{text}");
+    // once, however often it is looked at
+    for _ in 0..3 {
+        e.app.tick();
+    }
+    press(&mut e.app, KeyCode::Esc);
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    the_record(&mut e);
+}
+
+/// The record of a run whose second step failed, and `key` was the answer.
+fn answered(key: char) -> crate::journal::Entry {
+    let steps = recipe(&[SAYS, FAILS, RESTART]);
+    let mut e = with(session(server("0", 0)), "", &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char(key));
+    over(&mut e.app);
+    e.app.tick();
+    the_record(&mut e)
+}
+
+/// A command that failed may have done half of its work.
+#[test]
+fn journal_a_recipe_that_was_stopped_tells_how_far_it_came() {
+    let got = answered('x');
+    let want = [
+        ("ok", ""),
+        ("partial", "종료 코드 3"),
+        ("failed", "시작하지 않음"),
+    ];
+    assert_eq!(ends(&got), want);
+    let no_undo: Vec<_> = got.items.iter().map(|i| i.no_undo).collect();
+    assert_eq!(no_undo, [true, true, false]);
+}
+
+#[test]
+fn journal_a_step_that_was_passed_over_says_why() {
+    let want = [("ok", ""), ("partial", "종료 코드 3 (건너뜀)"), ("ok", "")];
+    assert_eq!(ends(&answered('n')), want);
+}
+
+/// Nothing of it was done: only the failure log has it.
+#[test]
+fn journal_a_recipe_that_never_got_to_do_anything_is_not_in_it() {
+    let (cmd, moved) = moving("0");
+    let mut e = with(session(cmd), "", &recipe(&[RESTART]));
+    preview(&mut e.app);
+    moved.store(true, std::sync::atomic::Ordering::Relaxed);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    e.app.tick();
+    let got = journal(&mut e);
+    assert!(got.is_empty(), "{got:#?}");
+}
+
+#[test]
+fn journal_a_recipe_still_running_as_hdir_ends_is_recorded() {
+    let steps = recipe(&[SAYS, &long(), RESTART]);
+    let mut e = with(session(server("0", 0)), "", &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "the second step", |a| {
+        let r = a.recipe.running.as_ref().unwrap();
+        r.job.run().at() == 1 && r.job.run().states()[1] == crate::recipe_run::State::Running
+    });
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    let want = [
+        ("ok", ""),
+        ("partial", "끝나기 전에 hdir을 끝냄"),
+        ("failed", "시작하지 않음"),
+    ];
+    assert_eq!(ends(&the_record(&mut e)), want);
+}
+
+/// Nobody was there to take in the answer before hdir ended.
+#[test]
+fn journal_a_recipe_stopped_right_before_the_end_is_recorded() {
+    let mut e = with(session(server("0", 0)), "", &recipe(&[SAYS, FAILS]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    press(&mut e.app, KeyCode::Esc);
+    e.app.quit_jobs(Duration::from_millis(50), &mut Vec::new());
+    let want = [("ok", ""), ("partial", "종료 코드 3")];
+    assert_eq!(ends(&the_record(&mut e)), want);
+}
+
+#[test]
+fn journal_a_service_that_never_got_the_terminal_was_not_touched() {
+    let mut e = with(session(server("1000", 1)), "", &recipe(&[SAYS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    until(&mut e.app, "the terminal", |a| a.pending_monitor.is_some());
+    e.app.pending_monitor = None;
+    asks(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    e.app.tick();
+    let got = the_record(&mut e);
+    assert_eq!(ends(&got)[1], ("failed", "터미널에서 실행되지 않음"));
+    assert!(!got.items[1].no_undo);
 }
 
 #[test]
@@ -1147,6 +1304,13 @@ mod copies {
         over(&mut e.app);
         assert_eq!(fs::read_to_string(to.join("app.jar")).unwrap(), "new");
         assert!(e.app.fail_box.is_empty(), "{:?}", e.app.status);
+        // the files have a record of their own, with what an undo needs
+        let got = journal(&mut e);
+        let ops: Vec<_> = got.iter().map(|e| e.op).collect();
+        assert_eq!(ops, [crate::journal::Op::Recipe, crate::journal::Op::Copy]);
+        let want = [("1 copy", "ok", ""), ("2 run", "ok", "")];
+        assert_eq!(steps(&got[0]), want.map(|(n, r, w)| (n.to_string(), r, w)));
+        assert!(!got[0].items[0].no_undo && got[0].items[1].no_undo);
     }
 
     #[test]
@@ -1180,6 +1344,66 @@ mod copies {
         e.app.cancel_job_by_id(id);
         asks(&mut e.app);
         assert!(!to.join("app.jar").exists());
+    }
+
+    /// `to` has the second of two files already.
+    fn half_there() -> (Env, TempDir, PathBuf) {
+        let (e, t, to) = here(|to| vec![format!("{}\nmany = true", copy(to))]);
+        fs::write(e.cfg.path().join("app-2.jar"), "new").unwrap();
+        fs::write(to.join("app-2.jar"), "old").unwrap();
+        (e, t, to)
+    }
+
+    #[test]
+    fn journal_a_copy_that_sent_a_part_is_partly_done() {
+        let (mut e, _t, to) = half_there();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        press(&mut e.app, KeyCode::Char('s'));
+        asks(&mut e.app);
+        assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(to.join("app-2.jar")).unwrap(), "old");
+        press(&mut e.app, KeyCode::Char('x'));
+        e.app.tick();
+        let got = journal(&mut e);
+        let ops: Vec<_> = got.iter().map(|e| e.op).collect();
+        assert_eq!(ops, [crate::journal::Op::Recipe, crate::journal::Op::Copy]);
+        assert_eq!(ends(&got[0])[0].0, "partial");
+    }
+
+    #[test]
+    fn journal_a_copy_that_sent_nothing_did_nothing() {
+        let (mut e, _t, to) = here(|to| vec![copy(to)]);
+        fs::write(to.join("app-1.jar"), "old").unwrap();
+        preview(&mut e.app);
+        run(&mut e.app);
+        wait_dialog(&mut e.app);
+        press(&mut e.app, KeyCode::Char('s'));
+        asks(&mut e.app);
+        press(&mut e.app, KeyCode::Char('x'));
+        e.app.tick();
+        assert!(e.app.recipe_blocker().is_none());
+        assert!(journal(&mut e).is_empty());
+    }
+
+    /// hdir ends while the copy is under way: the run is there if the copy is.
+    #[test]
+    fn journal_a_copy_cut_short_by_the_end_of_hdir_is_in_both_records_or_none() {
+        for wait in [Duration::ZERO, Duration::from_secs(60)] {
+            let (mut e, _t, _to) = half_there();
+            preview(&mut e.app);
+            run(&mut e.app);
+            wait_dialog(&mut e.app);
+            e.app.dialog = None;
+            e.app.quit_jobs(wait, &mut Vec::new());
+            let got = journal(&mut e);
+            let of = |op| got.iter().find(|e| e.op == op);
+            let run = of(crate::journal::Op::Recipe);
+            let copied = of(crate::journal::Op::Copy).is_some();
+            assert_eq!(run.is_some(), copied, "{wait:?}: {got:#?}");
+            assert!(run.is_none_or(|r| ends(r)[0].0 == "partial"));
+        }
     }
 
     #[test]
@@ -1231,4 +1455,421 @@ mod copies {
         over(&mut e.app);
         assert_eq!(fs::read_to_string(to.join("app-1.jar")).unwrap(), "new");
     }
+}
+
+const ASKS: &str = "confirm = \"DB를 옮겼나요?\"";
+
+/// Up to the question of a step.
+fn to_the_question(app: &mut App) {
+    until(app, "the question", |a| a.dialog.is_some());
+    let s = draw_text(app, 120, 30);
+    assert!(s.contains("DB를 옮겼나요?"), "{s}");
+    assert!(red(app), "a bare Enter does not go on");
+}
+
+fn waiting(app: &App) -> bool {
+    app.recipe_blocker().is_some_and(|(_, _, asking)| asking)
+}
+
+#[test]
+fn a_question_between_two_steps_waits_for_a_yes() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[ASKS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    to_the_question(&mut e.app);
+    assert!(waiting(&e.app));
+    for _ in 0..10 {
+        e.app.tick();
+    }
+    assert_eq!(restarts(&cmd), 0);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('y'));
+    assert_eq!(restarts(&cmd), 0, "y only moves");
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    assert!(e.app.dialog.is_none());
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+    let got = the_record(&mut e);
+    let want = [("1 confirm", "ok", ""), ("2 service", "ok", "")];
+    assert_eq!(steps(&got), want.map(|(n, r, w)| (n.to_string(), r, w)));
+    let no_undo: Vec<bool> = got.items.iter().map(|i| i.no_undo).collect();
+    assert_eq!(no_undo, [false, true]);
+    // what was asked may have a value in it
+    let text = fs::read_to_string(crate::journal::file(e.cfg.path())).unwrap();
+    assert!(!text.contains("DB"), "{text}");
+}
+
+#[test]
+fn a_no_to_the_question_ends_the_run_and_is_no_failure() {
+    let cmd = server("0", 0);
+    let steps = recipe(&[SAYS, ASKS, RESTART]);
+    let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 0);
+    assert!(e.app.dialog.is_none() && e.app.fail_box.is_empty());
+    let log = fs::read_to_string(e.cfg.path().join("failures.jsonl")).unwrap_or_default();
+    assert_eq!(log, "");
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(!s.contains("실패"), "{s}");
+    let got = the_record(&mut e);
+    let ends: Vec<_> = steps_of(&got);
+    assert_eq!(ends, ["ok", "failed", "failed"]);
+}
+
+fn steps_of(of: &crate::journal::Entry) -> Vec<&str> {
+    ends(of).into_iter().map(|(end, _)| end).collect()
+}
+
+#[test]
+fn a_question_can_be_put_off_and_asked_again() {
+    let cmd = server("0", 0);
+    let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[ASKS, RESTART]));
+    preview(&mut e.app);
+    run(&mut e.app);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.dialog.is_none() && waiting(&e.app));
+    let said = e.app.status.clone().unwrap_or_default();
+    assert!(said.contains("Enter"), "{said}");
+    // it does not come back by itself
+    for _ in 0..20 {
+        later(&mut e.app);
+        e.app.tick();
+    }
+    assert!(e.app.dialog.is_none() && waiting(&e.app));
+    press(&mut e.app, KeyCode::Enter);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    // or the end of it, without the question
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 0);
+}
+
+/// What is typed for something else would answer it.
+#[test]
+fn a_question_does_not_come_over_someone_at_work() {
+    let cmd = server("0", 0);
+    let steps = recipe(&[&long_enough(), ASKS, RESTART]);
+    let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.recipes.is_none());
+    e.app.cmdline = Some(CmdLine::default());
+    until(&mut e.app, "its turn", waits_for_a_word);
+    let said = e.app.status.clone().unwrap_or_default();
+    assert!(said.contains("app"), "{said}");
+    later(&mut e.app);
+    for _ in 0..10 {
+        e.app.tick();
+    }
+    assert!(e.app.dialog.is_none());
+    e.app.cmdline = None;
+    press(&mut e.app, KeyCode::Down);
+    for _ in 0..10 {
+        e.app.tick();
+    }
+    assert!(e.app.dialog.is_none(), "keys are coming");
+    later(&mut e.app);
+    to_the_question(&mut e.app);
+    // put off with the window closed: the window has it
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    e.app.panel_action(Action::Recipes);
+    press(&mut e.app, KeyCode::Enter);
+    to_the_question(&mut e.app);
+    later(&mut e.app);
+    // (asked for, so Tab is for its buttons)
+    press(&mut e.app, KeyCode::Tab);
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Enter);
+    over(&mut e.app);
+    assert_eq!(restarts(&cmd), 1);
+}
+
+/// A run with the window closed, up to the question that comes by itself.
+fn unasked(cmd: &Arc<FakeCmd>, config: &str, step: &str, what: &str) -> Env {
+    let steps = recipe(&[&long_enough(), step, RESTART]);
+    let mut e = with(session(Arc::clone(cmd)), config, &steps);
+    e.app.launcher = Arc::new(Tty(Mutex::default(), Ok(0)));
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    assert!(e.app.recipes.is_none());
+    later(&mut e.app);
+    until(&mut e.app, "the question", |a| a.dialog.is_some());
+    let s = draw_text(&mut e.app, 120, 30);
+    assert!(s.contains(what), "{s}");
+    e
+}
+
+/// Keys that were meant for the panels, `gap` ms after each other.
+fn typed(app: &mut App, keys: &[KeyCode], gap: u64) {
+    for key in keys {
+        press(app, *key);
+        later_by(app, gap);
+    }
+}
+
+fn line(text: &str) -> Vec<KeyCode> {
+    let keys = text.chars().map(KeyCode::Char);
+    keys.chain([KeyCode::Enter]).collect()
+}
+
+const PROD: &str = "[[servers]]\nname = \"prod-web\"\nhost = \"prod-web\"\nprod = true\n";
+
+#[test]
+fn what_is_typed_as_the_question_comes_is_no_answer_to_it() {
+    let tab = vec![KeyCode::Tab, KeyCode::Enter];
+    let both = vec![KeyCode::BackTab, KeyCode::Enter];
+    // the other panel, and a folder of this one
+    let right = vec![KeyCode::Right, KeyCode::Enter];
+    let down = vec![KeyCode::Down, KeyCode::Enter];
+    for config in ["", PROD] {
+        for (keys, gap) in [
+            (line(":cd deploy"), 120),
+            (line(":ls"), 120),
+            (line("y"), 120),
+            (tab.clone(), 500),
+            (both.clone(), 500),
+            (right.clone(), 500),
+            (down.clone(), 500),
+        ] {
+            // at once, and after a look at something else
+            for wait in [0, 1000] {
+                let cmd = server("0", 0);
+                let mut e = unasked(&cmd, config, ASKS, "DB를 옮겼나요?");
+                later_by(&mut e.app, wait);
+                typed(&mut e.app, &keys, gap);
+                for _ in 0..5 {
+                    e.app.tick();
+                }
+                assert!(
+                    e.app.dialog.is_some() && waiting(&e.app),
+                    "{keys:?} {wait} {config}"
+                );
+                assert_eq!(restarts(&cmd), 0);
+                // then the person reads it
+                later(&mut e.app);
+                press(&mut e.app, KeyCode::Char('y'));
+                later(&mut e.app);
+                press(&mut e.app, KeyCode::Enter);
+                over(&mut e.app);
+                assert_eq!(restarts(&cmd), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn what_is_typed_as_sudo_asks_for_the_terminal_is_no_answer_to_it() {
+    let tab = vec![KeyCode::Tab, KeyCode::Enter];
+    let down = vec![KeyCode::Down, KeyCode::Enter];
+    for (keys, gap) in [
+        (line(":ls"), 120),
+        (line("run"), 120),
+        (tab, 500),
+        (down, 500),
+    ] {
+        for wait in [0, 1000] {
+            for english in [false, true] {
+                let lang = if english { Lang::En } else { Lang::Ko };
+                crate::i18n::with_lang(lang, || {
+                    let cmd = server("1000", 0);
+                    let mut e = unasked(&cmd, "", RESTART, "sudo");
+                    later_by(&mut e.app, wait);
+                    typed(&mut e.app, &keys, gap);
+                    for _ in 0..5 {
+                        e.app.tick();
+                    }
+                    assert!(e.app.dialog.is_some(), "{keys:?} {wait}");
+                    assert!(e.app.pending_monitor.is_none(), "{keys:?} {wait}");
+                });
+            }
+        }
+    }
+}
+
+/// The question about quitting was over it: the Enter behind the key that
+/// closed that one is not for this one.
+#[test]
+fn a_question_that_comes_back_waits_again() {
+    for step in [ASKS, RESTART] {
+        let cmd = server("1000", 0);
+        let mut e = unasked(&cmd, "", step, "app");
+        later(&mut e.app);
+        e.app.request_quit();
+        assert!(e.app.under_quit.is_some(), "{:?}", e.app.dialog);
+        until(&mut e.app, "the question is back", |a| {
+            press(a, KeyCode::Esc);
+            a.under_quit.is_none() && a.dialog.is_some()
+        });
+        later_by(&mut e.app, 200);
+        press(&mut e.app, KeyCode::Enter);
+        for _ in 0..5 {
+            e.app.tick();
+        }
+        assert!(e.app.dialog.is_some(), "{step}");
+        assert!(e.app.pending_monitor.is_none(), "{step}");
+    }
+}
+
+/// Its name may be long: what else there is to say has room beside it.
+#[test]
+fn a_run_that_waits_leaves_room_for_other_messages() {
+    let cmd = server("0", 0);
+    let long = "아주 긴 이름의 레시피 ".repeat(4);
+    let steps = recipe(&[&long_enough(), ASKS]).replace("\"app\"", &format!("\"{long}\""));
+    let mut e = with(session(Arc::clone(&cmd)), "", &steps);
+    e.app.ask_idle = Some(Duration::from_secs(1));
+    preview(&mut e.app);
+    run(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    later(&mut e.app);
+    until(&mut e.app, "the question", |a| a.dialog.is_some());
+    later(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    for wide in [80, 120] {
+        e.app.status = Some("디스크가 가득 참".into());
+        let s = draw_text(&mut e.app, wide, 24);
+        assert!(s.contains("디스크가 가득 참"), "{s}");
+        assert!(
+            s.contains("아주 긴") && s.contains("답을 기다림: \\ x D"),
+            "{s}"
+        );
+    }
+}
+
+/// Put off with the window closed, nothing else on the screen tells of it.
+#[test]
+fn the_bottom_line_goes_on_telling_that_a_run_waits() {
+    let cmd = server("0", 0);
+    let mut e = unasked(&cmd, "", ASKS, "DB를 옮겼나요?");
+    later(&mut e.app);
+    // no is Enter: `n` is the same as Esc
+    press(&mut e.app, KeyCode::Char('n'));
+    assert!(e.app.dialog.is_none() && waiting(&e.app));
+    let told = |app: &mut App| {
+        let s = draw_text(app, 120, 30);
+        s.lines().last().unwrap().to_string() + s.lines().nth(28).unwrap()
+    };
+    for key in [KeyCode::Down, KeyCode::Up, KeyCode::Tab] {
+        press(&mut e.app, key);
+        e.app.tick();
+        let s = told(&mut e.app);
+        assert!(s.contains("app") && s.contains("답을 기다림"), "{s}");
+    }
+    // the window shows it itself
+    e.app.panel_action(Action::Recipes);
+    e.app.status = None;
+    let s = told(&mut e.app);
+    assert!(!s.contains("답을 기다림"), "{s}");
+    press(&mut e.app, KeyCode::Char('x'));
+    over(&mut e.app);
+    press(&mut e.app, KeyCode::Esc);
+    press(&mut e.app, KeyCode::Down);
+    let s = told(&mut e.app);
+    assert!(!s.contains("기다림"), "{s}");
+}
+
+fn long_enough() -> String {
+    SAYS.replace(
+        "echo built",
+        if cfg!(windows) {
+            "Start-Sleep 1"
+        } else {
+            "sleep 0.3"
+        },
+    )
+}
+
+fn waits_for_a_word(app: &mut App) -> bool {
+    waiting(app)
+}
+
+#[test]
+fn quitting_ends_a_run_that_waits_for_its_question() {
+    for put_off in [false, true] {
+        let cmd = server("0", 0);
+        let mut e = with(session(Arc::clone(&cmd)), "", &recipe(&[ASKS, RESTART]));
+        preview(&mut e.app);
+        run(&mut e.app);
+        to_the_question(&mut e.app);
+        if put_off {
+            later(&mut e.app);
+            press(&mut e.app, KeyCode::Esc);
+            press(&mut e.app, KeyCode::Esc);
+            press(&mut e.app, KeyCode::F(10));
+            assert!(e.app.running && e.app.quit_block.is_open());
+            until_shown(&mut e.app, "배포 레시피");
+        }
+        e.app.cancel_all_and_quit(Leaving::Cd, Context::Panel);
+        until(&mut e.app, "hdir ends", |a| !a.running);
+        assert_eq!(restarts(&cmd), 0);
+        // an answer that is late starts nothing
+        e.app.recipe_answered(Some(true));
+        for _ in 0..10 {
+            e.app.tick();
+        }
+        assert_eq!(restarts(&cmd), 0);
+    }
+}
+
+#[test]
+fn the_question_on_a_production_server_is_red() {
+    for (prod, red) in [("", false), ("prod = true\n", true)] {
+        let config = format!("[[servers]]\nname = \"prod-web\"\nhost = \"prod-web\"\n{prod}");
+        let mut e = with(session(server("0", 0)), &config, &recipe(&[ASKS]));
+        preview(&mut e.app);
+        run(&mut e.app);
+        to_the_question(&mut e.app);
+        let Some((Dialog::Choice { danger, .. }, _)) = &e.app.dialog else {
+            panic!()
+        };
+        assert_eq!(*danger, red, "{prod}");
+    }
+}
+
+/// The program of the settings, on the server.
+#[test]
+fn a_container_is_restarted_with_the_program_of_the_settings() {
+    let cmd = FakeCmd::new(|a| {
+        if a.get(1).is_some_and(|a| a == "-G") {
+            return ok("user deploy\nhostname web.example.com\nport 22\n");
+        }
+        let cmd = crate::testutil::remote_cmd(a).unwrap_or("");
+        match cmd.contains("'ps'") {
+            true => ok("{\"ID\":\"0123456789ab\",\"Names\":\"web\"}\n"),
+            false => ok(""),
+        }
+    });
+    let steps = recipe(&["docker = \"web\"\naction = \"restart\""]);
+    let config = "[docker]\ncommand = \"nerdctl\"\n";
+    let mut e = with(session(Arc::clone(&cmd)), config, &steps);
+    preview(&mut e.app);
+    run(&mut e.app);
+    over(&mut e.app);
+    let sent = cmd.remote_cmds();
+    let did: Vec<_> = sent.iter().filter(|c| c.contains("'restart'")).collect();
+    assert_eq!(did.len(), 1, "{sent:?}");
+    assert!(
+        did[0].contains("nerdctl") && did[0].contains("0123456789ab"),
+        "{did:?}"
+    );
+    let got = the_record(&mut e);
+    assert_eq!(steps_of(&got), ["ok"]);
+    assert!(got.items[0].no_undo);
 }
