@@ -1,5 +1,6 @@
 //! `u` in the journal (HDIR-569): the preview, the undo and what it leaves
-//! behind, and the line Ctrl+Z adds. The rules are in `journal_undo`.
+//! behind, and the line Ctrl+Z adds. The rules are in `journal_undo`. A record
+//! of a server uses the connection of a panel on it, in the workers only.
 
 use std::collections::HashSet;
 
@@ -19,6 +20,8 @@ pub struct Ask {
     finder: bool,
     /// What the preview found and said.
     told: Told,
+    /// The server of the record, and what the undo takes from there.
+    server: Option<(String, Vec<PathBuf>)>,
 }
 
 /// The disk of a preview: its counts end when `.0` is set.
@@ -182,14 +185,28 @@ impl App {
             // (the message of a rename that worked has no pair)
             UndoOp::Rename { from, .. } => mark.made = Some(from.clone()),
             UndoOp::Trash { items } => mark.expected = items.len(),
-            // nothing comes back from a delete; a server's is another matter
-            UndoOp::PermanentDelete { .. }
-            | UndoOp::RemoteMkdir { .. }
-            | UndoOp::RemoteNewFile { .. }
-            | UndoOp::RemoteRename { .. } => return None,
+            UndoOp::RemoteMkdir { path, .. } | UndoOp::RemoteNewFile { path, .. } => {
+                mark.made = Some(path.clone());
+            }
+            UndoOp::RemoteRename { from, .. } => mark.made = Some(from.clone()),
+            // nothing comes back from a delete
+            UndoOp::PermanentDelete { .. } => return None,
             UndoOp::BatchRename { .. } | UndoOp::BatchRenameIn { .. } => {}
         }
         Some(mark)
+    }
+
+    /// The connection of a panel that can undo on the server `host`.
+    fn server_panel(&self, host: &str) -> Option<Arc<RemoteSession>> {
+        self.sessions()
+            .into_iter()
+            .find(|s| journal_undo::server::usable(s, host))
+    }
+
+    /// The connections the panels have.
+    fn sessions(&self) -> Vec<Arc<RemoteSession>> {
+        let all = self.panels.iter().filter_map(|p| p.location.session());
+        all.cloned().collect()
     }
 
     /// `u`: read what undoing the record `id` would do.
@@ -204,6 +221,8 @@ impl App {
         let wait = self.journal_log.waiter(Duration::from_secs(2));
         let keep = self.settings.journal_keep_days;
         let store = Arc::clone(&self.trash);
+        // (the host of the record is not known before it is read)
+        let sessions = self.sessions();
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
@@ -213,8 +232,13 @@ impl App {
                 if let Some(why) = journal_undo::cannot(&entry) {
                     return Err(why.text().to_string());
                 }
-                let disk = Stoppable(&stopped);
-                let plan = journal_undo::plan_now(&entry, &later, &disk, &*store, None);
+                let plan = match journal_undo::server_host(&entry) {
+                    None => {
+                        let disk = Stoppable(&stopped);
+                        journal_undo::plan_now(&entry, &later, &disk, &*store, None)
+                    }
+                    Some(host) => server_plan(&entry, &later, host, &sessions, &stopped)?,
+                };
                 Ok((entry, plan))
             });
             let _ = tx.send(preview);
@@ -293,6 +317,10 @@ impl App {
             go,
             finder,
             told: plan.told(),
+            server: journal_undo::server_host(entry).map(|host| {
+                let now = plan.go().map(|r| r.now.clone()).collect();
+                (host.to_string(), now)
+            }),
         };
         self.dialog = Some((dialog, PendingAction::JournalUndo(Box::new(ask))));
         self.guard_new_question(KeyCode::Char('u'));
@@ -319,6 +347,18 @@ impl App {
         let Some(dir) = self.config_dir.clone() else {
             return;
         };
+        let mut session = None;
+        if let Some((host, paths)) = &ask.server {
+            let Some(found) = self.server_panel(host) else {
+                self.status = Some(journal_undo::server::needs_panel(host));
+                return;
+            };
+            if let Some(why) = self.saving_in(&found, paths) {
+                self.status = Some(why);
+                return;
+            }
+            session = Some(found);
+        }
         let wait = self.journal_log.waiter(Duration::from_secs(2));
         let keep = self.settings.journal_keep_days;
         let watch = Arc::new(crate::trash::Watch::default());
@@ -339,8 +379,11 @@ impl App {
             let mut ran = match read(&dir, keep, &ask.id) {
                 Ok((entry, _)) => {
                     let ran = match journal_undo::cannot(&entry) {
-                        None => journal_undo::run(&entry, &ask.go, &*store, &watch, ask.told),
                         Some(why) => failed(why),
+                        None => match &session {
+                            Some(s) => journal_undo::server::run(&entry, &ask.go, s, &watch),
+                            None => journal_undo::run(&entry, &ask.go, &*store, &watch, ask.told),
+                        },
                     };
                     read_entry = Some(entry);
                     ran
@@ -386,7 +429,7 @@ impl App {
             }
         }
         self.follow_favorites([ran.back.as_slice(), ran.moved.as_slice()].concat());
-        self.follow_removed(None, &ran.gone);
+        self.follow_removed(ran.host.as_deref(), &ran.gone);
         self.reload_both();
         self.load_journal(Change::None);
         let n = ran.done.len();
@@ -403,7 +446,16 @@ impl App {
                     "Cancelled: undone {n}/{asked}"
                 )
             }
+            // (neither done nor left as it was)
+            Some(first) if ran.unknown > 0 => crate::tr!(
+                "알 수 없음 (확인된 되돌림 {n}/{asked}): {first}",
+                "Not known ({n}/{asked} known to be undone): {first}"
+            ),
             None => crate::tr!("되돌림: {n}개", "Undone: {n}"),
+            Some(first) if n == 0 => crate::tr!(
+                "되돌리지 못함 (0/{asked}): {first}",
+                "Not undone (0/{asked}): {first}"
+            ),
             Some(first) => crate::tr!(
                 "일부만 되돌림 ({n}/{asked}): {first}",
                 "Partly undone ({n}/{asked}): {first}"
@@ -451,6 +503,28 @@ fn keep_the_rest(older: &mut UndoStack, entry: &Entry, ran: &mut Ran) {
     }
 }
 
+/// The plan of a record of the server `host`, over the connection of a panel
+/// on it. None is needed where the record has nothing to look for. Blocking.
+fn server_plan(
+    entry: &Entry,
+    later: &[Entry],
+    host: &str,
+    sessions: &[Arc<RemoteSession>],
+    stop: &AtomicBool,
+) -> Result<Plan, String> {
+    use journal_undo::server;
+    let disk = if server::wanted(entry).is_empty() {
+        server::ServerDisk::default()
+    } else {
+        let s = (sessions.iter())
+            .find(|s| server::usable(s, host))
+            .ok_or_else(|| server::needs_panel(host))?;
+        server::disk(entry, s, stop)?
+    };
+    let bin = journal_undo::Bin::NoView;
+    Ok(journal_undo::plan(entry, later, &disk, &bin, None))
+}
+
 /// A record that can no longer be undone, found when the run began.
 fn failed(why: Cannot) -> Ran {
     Ran {
@@ -471,12 +545,18 @@ pub(super) fn preview_lines(
     let (all, can) = (plan.rows.len() + plan.unnamed, go.len());
     let skipped = all - can;
     let gone = go.iter().filter(|r| r.source_gone).count();
+    let host = journal_undo::server_host(entry);
+    let mut title = format!(
+        "{} {}",
+        crate::fail_view::short_time(&entry.ts),
+        crate::journal_view::op_word(entry.op)
+    );
+    if let Some(host) = host {
+        title.push_str(" · ");
+        title.push_str(&crate::compare_view::sanitize(host));
+    }
     let mut message = vec![
-        format!(
-            "{} {}",
-            crate::fail_view::short_time(&entry.ts),
-            crate::journal_view::op_word(entry.op)
-        ),
+        title,
         crate::tr!(
             "{all}개 중 {can}개 되돌릴 수 있음, {skipped}개 건너뜀",
             "{can} of {all} can be undone, {skipped} skipped"
@@ -496,6 +576,14 @@ pub(super) fn preview_lines(
             Op::Chown => crate::tr!(
                 "소유자를 되돌릴 것: {can}개",
                 "To give the old owner: {can}"
+            ),
+            Op::Mkdir if host.is_some() => crate::tr!(
+                "빈 폴더를 서버에서 지움 (휴지통 없음): {can}개",
+                "Empty folders to remove on the server (no trash): {can}"
+            ),
+            Op::NewFile if host.is_some() => crate::tr!(
+                "빈 파일을 서버에서 지움 (휴지통 없음): {can}개",
+                "Empty files to remove on the server (no trash): {can}"
             ),
             Op::Copy | Op::Restore | Op::Mkdir | Op::NewFile => {
                 crate::tr!("휴지통으로 보낼 것: {can}개", "To go to the trash: {can}")

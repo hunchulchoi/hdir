@@ -183,6 +183,7 @@ impl App {
         let what = perm_what("+x/-x", &paths);
         let log = Arc::clone(&self.perm_failed);
         let noted = Arc::clone(&self.perm_noted);
+        let journaled = self.journal_on();
         self.spawn_perm(
             crate::i18n::t("실행 권한 변경 중…", "Toggling execute permission…").into(),
             what,
@@ -192,10 +193,11 @@ impl App {
                     Some(sess) => server_perm_end(
                         crate::perm_journal::noted_server(
                             &noted,
-                            crate::journal::Op::Chmod,
+                            (crate::journal::Op::Chmod, false),
                             &sess.name,
                             &paths,
-                            false,
+                            &cancel,
+                            &|| crate::perm_journal::look_server(&sess, &paths, journaled, &cancel),
                             || crate::remote_ops::toggle_exec(&sess, &paths, &cancel),
                         ),
                         ko,

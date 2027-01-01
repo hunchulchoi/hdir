@@ -27,6 +27,7 @@ use std::sync::Mutex;
 use super::*;
 use crate::i18n::t;
 use crate::journal::{self, Draft, Entry, Item, Look, Op, Place};
+use crate::journal_undo::Found;
 use crate::journal_view::{self, Change, Goto, JournalPane, Outcome};
 use crate::record_file::Snapshot;
 use crate::sftp_ops::End;
@@ -113,6 +114,17 @@ fn name_of(path: &Path) -> &std::ffi::OsStr {
 
 fn parent_of(path: &Path) -> &Path {
     path.parent().unwrap_or(path)
+}
+
+/// The identity of an item of a server, as [`journal::look_at`] takes it
+/// here. `None`: it was not looked at.
+fn identify(item: &mut Item, seen: Option<&Found>) {
+    let Some((seen, id)) = seen.and_then(|s| Some((s, s.id?))) else {
+        return;
+    };
+    (item.dev, item.ino) = (Some(id.0), Some(id.1));
+    item.size = seen.file.then_some(seen.len);
+    item.mtime = seen.mtime;
 }
 
 /// A record of `op` on `paths`, each with where it went and why it failed.
@@ -574,12 +586,14 @@ impl App {
         self.journal_record(draft)
     }
 
-    /// A rename of `from` to `to`, on `host` or here.
+    /// A rename of `from` to `to`, on `host` or here. `seen`: what is at
+    /// `to` on the server.
     pub(super) fn journal_renamed(
         &mut self,
         host: Option<&str>,
         from: &Path,
         to: &Path,
+        seen: Option<&Found>,
     ) -> Option<String> {
         let look = match host {
             None => Look::At(to.to_path_buf()),
@@ -591,6 +605,7 @@ impl App {
             if parent_of(to) != parent_of(from) {
                 item.to_dir = Some(journal::Stored::of(parent_of(to)));
             }
+            identify(item, seen);
         }
         draft.entry.undo_id = Some(draft.entry.id.clone());
         self.journal_record(draft)
@@ -666,11 +681,13 @@ impl App {
     }
 
     /// A folder or an empty file was made at `path`, on `host` or here.
+    /// `seen`: what is there on the server.
     pub(super) fn journal_made(
         &mut self,
         op: Op,
         host: Option<&str>,
         path: &Path,
+        seen: Option<&Found>,
     ) -> Option<String> {
         let mut draft = Draft {
             entry: Entry::new(op),
@@ -681,7 +698,9 @@ impl App {
             None => Look::At(path.to_path_buf()),
             Some(_) => Look::No,
         };
-        draft.add(Item::new(name_of(path), None), look);
+        let mut item = Item::new(name_of(path), None);
+        identify(&mut item, seen);
+        draft.add(item, look);
         draft.entry.undo_id = Some(draft.entry.id.clone());
         self.journal_record(draft)
     }

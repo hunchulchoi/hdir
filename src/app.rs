@@ -213,6 +213,7 @@ fn local_perm_end(r: crate::perms::BatchReport, ko: &str, en: &str) -> PermResul
 
 fn server_perm_end(r: Result<(), String>, ko: &str, en: &str, done: String) -> PermResult {
     match r {
+        Err(e) if e == crate::perm_journal::cancelled_before() => Ok(PermEnd::Cancelled(e)),
         Ok(()) => Ok(PermEnd::Done(done)),
         Err(e) if e == crate::session::cancelled_msg() => Ok(PermEnd::Cancelled(crate::tr!(
             "{ko} 취소됨: 일부는 이미 바뀌었을 수 있고, 서버에서 계속될 수 있음",
@@ -1772,9 +1773,9 @@ enum BgResult {
     /// Its new path, and what it was then.
     Rename(std::io::Result<(PathBuf, crate::mark::Marks)>),
     MultiRename(Result<crate::mark::Marks, crate::rename::BatchError>),
-    RemoteMkdir(Result<PathBuf, String>),
-    NewFile(Result<PathBuf, String>),
-    RemoteRename(Result<PathBuf, String>),
+    RemoteMkdir(remote_ops::Made),
+    NewFile(remote_ops::Made),
+    RemoteRename(remote_ops::Made),
     RemoteDelete(Result<(), String>),
     RemoteFetch(Result<EditCopy, String>),
     /// Whether the server says the file may not be edited by this person.

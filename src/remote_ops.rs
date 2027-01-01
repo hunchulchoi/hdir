@@ -7,6 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::journal_undo::Found;
 use crate::platform::{os_bytes, os_from_bytes, remote_bytes};
 use crate::preview::{self, Limits, Preview};
 use crate::remote::{
@@ -207,29 +208,67 @@ fn ok_or_stderr(out: CmdOutput) -> Result<CmdOutput, String> {
     ))
 }
 
+/// The path an operation made, and what is there, where that was asked for
+/// and could be told.
+pub type Made = Result<(PathBuf, Option<Found>), String>;
+
+/// Run `cmd`, which makes `path`, and with `look` tell in the same command
+/// what is there then: no other item can take the name in between, and the
+/// connection cannot go.
+fn exec_making(
+    s: &RemoteSession,
+    cmd: Vec<u8>,
+    path: &Path,
+    look: bool,
+) -> Result<(CmdOutput, Option<Found>), String> {
+    let path = remote_bytes(path.as_os_str());
+    let cmd = match look {
+        true => crate::remote::cat(&[
+            &cmd,
+            b" || exit $?; ",
+            &crate::remote_look::script(&s.os, &[(&path, false)]),
+        ]),
+        false => cmd,
+    };
+    let out = s.exec(&cmd).map_err(|e| e.message())?;
+    let seen = look.then(|| crate::remote_look::found(&out.stdout));
+    Ok((out, seen.flatten()))
+}
+
 /// `mkdir -- parent/name` (never `-p`: an existing name is an error).
 pub fn mkdir(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    mkdir_seen(s, parent, name, false).map(|made| made.0)
+}
+
+/// [`mkdir`] that tells, with `look`, what is there then.
+pub fn mkdir_seen(s: &RemoteSession, parent: &Path, name: &str, look: bool) -> Made {
     if s.is_sftp() {
-        return crate::sftp_ops::mkdir(s, parent, name);
+        return crate::sftp_ops::mkdir(s, parent, name).map(|path| (path, None));
     }
     validate_name(name)?;
     let path = parent.join(name);
-    run_ok(s, &mkdir_cmd(&remote_bytes(path.as_os_str())))?;
-    Ok(path)
+    let cmd = mkdir_cmd(&remote_bytes(path.as_os_str()));
+    let (out, seen) = exec_making(s, cmd, &path, look)?;
+    ok_or_stderr(out)?;
+    Ok((path, seen))
 }
 
 /// An empty file `parent/name`; an existing name is an error.
 pub fn new_file(s: &RemoteSession, parent: &Path, name: &str) -> Result<PathBuf, String> {
+    new_file_seen(s, parent, name, false).map(|made| made.0)
+}
+
+/// [`new_file`] that tells, with `look`, what is there then.
+pub fn new_file_seen(s: &RemoteSession, parent: &Path, name: &str, look: bool) -> Made {
     if s.is_sftp() {
-        return crate::sftp_ops::new_file(s, parent, name);
+        return crate::sftp_ops::new_file(s, parent, name).map(|path| (path, None));
     }
     validate_name(name)?;
     let path = parent.join(name);
-    let out = s
-        .exec(&new_file_cmd(&remote_bytes(path.as_os_str())))
-        .map_err(|e| e.message())?;
+    let cmd = new_file_cmd(&remote_bytes(path.as_os_str()));
+    let (out, seen) = exec_making(s, cmd, &path, look)?;
     match out.code {
-        Some(0) => Ok(path),
+        Some(0) => Ok((path, seen)),
         Some(RENAME_EXISTS) => Err(crate::tr!("이미 존재함: {name}", "Already exists: {name}")),
         c => Err(first_line(
             &out.stderr,
@@ -267,8 +306,13 @@ pub fn not_empty_msg() -> String {
 
 /// Rename `from` to `new_name` in the same directory without replacing.
 pub fn rename(s: &RemoteSession, from: &Path, new_name: &str) -> Result<PathBuf, String> {
+    rename_seen(s, from, new_name, false).map(|made| made.0)
+}
+
+/// [`rename`] that tells, with `look`, what is there then.
+pub fn rename_seen(s: &RemoteSession, from: &Path, new_name: &str, look: bool) -> Made {
     if s.is_sftp() {
-        return crate::sftp_ops::rename(s, from, new_name);
+        return crate::sftp_ops::rename(s, from, new_name).map(|path| (path, None));
     }
     validate_name(new_name)?;
     let to = from.with_file_name(new_name);
@@ -276,9 +320,9 @@ pub fn rename(s: &RemoteSession, from: &Path, new_name: &str) -> Result<PathBuf,
         &remote_bytes(from.as_os_str()),
         &remote_bytes(to.as_os_str()),
     );
-    let out = s.exec(&cmd).map_err(|e| e.message())?;
+    let (out, seen) = exec_making(s, cmd, &to, look)?;
     match out.code {
-        Some(0) => Ok(to),
+        Some(0) => Ok((to, seen)),
         Some(RENAME_EXISTS) => Err(crate::tr!(
             "이미 존재함: {new_name}",
             "Already exists: {new_name}"
@@ -1124,6 +1168,59 @@ mod tests {
                 .unwrap()
             ]
         );
+    }
+
+    /// What was made is looked at in the command that made it.
+    #[cfg(unix)]
+    #[test]
+    fn what_was_made_is_told_by_the_same_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let s = crate::testutil::local_session(&home);
+        let ino = |p: &Path| {
+            use std::os::unix::fs::MetadataExt;
+            let m = std::fs::symlink_metadata(p).unwrap();
+            Some((m.dev(), m.ino()))
+        };
+        let (d, seen) = mkdir_seen(&s, &home, "-새 'd'", true).unwrap();
+        let seen = seen.expect("looked at");
+        assert!(seen.dir && seen.id == ino(&d));
+        let (f, seen) = new_file_seen(&s, &d, "a b", true).unwrap();
+        let seen = seen.expect("looked at");
+        assert!(seen.file && seen.empty && seen.id == ino(&f));
+        let was = ino(&f);
+        let (to, seen) = rename_seen(&s, &f, "c\nd", true).unwrap();
+        assert_eq!(seen.expect("looked at").id, was);
+        assert_eq!(ino(&to), was);
+        // what is there already is told as ever, and not looked at
+        assert!(mkdir_seen(&s, &home, "-새 'd'", true).is_err());
+        let e = new_file_seen(&s, &d, "c\nd", true).unwrap_err();
+        assert!(e.contains("이미 존재함"), "{e}");
+
+        let f = FakeCmd::new(|_| ok(""));
+        let fake = session(Arc::clone(&f));
+        // (an answer that says nothing of it is no failure)
+        assert_eq!(mkdir_seen(&fake, &p("/srv"), "x", true).unwrap().1, None);
+        let sent = f.remote_cmds();
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0].starts_with("mkdir -- '/srv/x' || exit $?; "),
+            "{sent:?}"
+        );
+    }
+
+    /// `mv -n` may leave the item, and end well, when the name was taken
+    /// after the check (coreutils 9.1, busybox, macOS).
+    #[cfg(unix)]
+    #[test]
+    fn a_rename_that_mv_did_not_do_is_no_rename() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        crate::testutil::server_program(&home, "mv", "exit 0");
+        let s = crate::testutil::local_session(&home);
+        std::fs::write(home.join("a"), "1").unwrap();
+        let e = rename(&s, &home.join("a"), "b").unwrap_err();
+        assert!(e.contains("이미 존재함"), "{e}");
     }
 
     #[test]

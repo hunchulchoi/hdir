@@ -63,6 +63,17 @@ pub fn draft(
     recursive: bool,
     ended: Option<Ended<'_>>,
 ) -> Draft {
+    draft_at(None, op, items, recursive, ended)
+}
+
+/// [`draft`] of what is on `host`, or here.
+fn draft_at(
+    host: Option<&str>,
+    op: Op,
+    items: &[(PathBuf, Option<Seen>, Option<Seen>)],
+    recursive: bool,
+    ended: Option<Ended<'_>>,
+) -> Draft {
     let mut draft = Draft {
         entry: Entry::new(op),
         look: Vec::new(),
@@ -121,7 +132,7 @@ pub fn draft(
         let src = &draft
             .entry
             .src
-            .get_or_insert_with(|| Place::new(None, from))
+            .get_or_insert_with(|| Place::new(host, from))
             .dir;
         if from.as_os_str() != src.os() {
             item.dir = Some(Stored::of(from));
@@ -131,8 +142,8 @@ pub fn draft(
     draft
 }
 
-/// The record of a change on the server `host`: what the items were there is
-/// not looked at, so it cannot be undone.
+/// The record of a change on the server `host` without the values of the
+/// items, which were not looked at: it cannot be undone.
 pub fn server_draft(op: Op, host: &str, paths: &[PathBuf], done: bool) -> Draft {
     let mut draft = Draft {
         entry: Entry::new(op),
@@ -256,24 +267,86 @@ pub fn noted(
     report
 }
 
-/// [`noted`] for a change on the server `host`.
+/// Why a change on a server was not begun: cancelled while it was looked at
+/// what is there.
+pub fn cancelled_before() -> &'static str {
+    crate::i18n::t(
+        "취소됨: 아무것도 바꾸지 않음",
+        "Cancelled: nothing was changed",
+    )
+}
+
+/// [`noted`] for a change on the server `host`. `look` is asked before and
+/// after the change, and gives all of `paths` in their order, or nothing: with
+/// both looks the record has each value, as [`noted`] has it here. What
+/// `cancel` stops before the change is not begun ([`cancelled_before`]).
 pub fn noted_server(
     slot: &Slot,
-    op: Op,
+    (op, recursive): (Op, bool),
     host: &str,
     paths: &[PathBuf],
-    recursive: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+    look: &dyn Fn() -> Option<Vec<crate::journal_undo::Found>>,
     change: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     put(slot, Some(server_draft(op, host, paths, false)));
+    let seen = || {
+        let all = look().filter(|all| all.len() == paths.len())?;
+        all.into_iter()
+            .map(|f| {
+                Some(Seen {
+                    mode: f.mode,
+                    owner: f.owner,
+                    id: f.id?,
+                    dir: f.dir,
+                    mtime: f.mtime,
+                    ctime: f.ctime,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    let before = seen();
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        put(slot, None);
+        return Err(cancelled_before().into());
+    }
     let done = change();
     match &done {
-        Ok(()) => put(slot, Some(server_draft(op, host, paths, true))),
+        Ok(()) => {
+            let both = before.and_then(|before| Some((before, seen()?)));
+            let draft = match both {
+                Some((before, now)) => {
+                    let items: Vec<_> = (paths.iter().zip(before).zip(now))
+                        .map(|((p, b), n)| (p.clone(), Some(b), Some(n)))
+                        .collect();
+                    let ended = Ended {
+                        failed: &[],
+                        cancelled: false,
+                    };
+                    draft_at(Some(host), op, &items, recursive, Some(ended))
+                }
+                None => server_draft(op, host, paths, true),
+            };
+            put(slot, Some(draft));
+        }
         // (an operation where nothing was done is in the failure log only)
         Err(e) if nothing_done(e, paths, recursive) => put(slot, None),
         Err(_) => {}
     }
     done
+}
+
+/// What `paths` are on the server, for a record (`journaled`). Blocking.
+pub fn look_server(
+    s: &crate::session::RemoteSession,
+    paths: &[PathBuf],
+    journaled: bool,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Option<Vec<crate::journal_undo::Found>> {
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    journaled
+        .then(|| crate::remote_look::all_there(s, &paths, cancel))
+        .flatten()
 }
 
 #[cfg(test)]
