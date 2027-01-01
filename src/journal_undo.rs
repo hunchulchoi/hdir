@@ -154,7 +154,8 @@ pub enum Why {
     ServerFolder,
     /// The file here that was uploaded is not as it was sent.
     NoOriginal,
-    /// The folder a move on a server came from is not there.
+    /// The folder a move on a server came from is not there, or its path
+    /// leads to another one.
     OldFolder,
     /// That folder is on another file system now.
     OtherDevice,
@@ -320,8 +321,8 @@ impl Why {
                 "the original here is gone or changed: the copy on the server stays",
             ),
             Why::OldFolder => t(
-                "원래 폴더가 없거나 폴더가 아님",
-                "its old folder is gone or is no folder",
+                "원래 폴더가 없거나 다른 폴더임",
+                "its old folder is gone or is another one",
             ),
             Why::OtherDevice => t(
                 "원래 폴더가 다른 파일시스템에 있음",
@@ -911,8 +912,11 @@ pub fn cannot(entry: &Entry) -> Option<Cannot> {
     match entry.op {
         // (a download's copy is here, an upload's on the server)
         Op::Copy if remote(&entry.dst) && !there() => Some(Cannot::Server),
-        // (a move on a server needs what it was, as an upload does)
-        Op::Move if server_host(entry).is_some() && !identified() => Some(Cannot::Server),
+        // (a move on a server needs what it was, as an upload does, and
+        // which folder it came from)
+        Op::Move if server_host(entry).is_some() && !(identified() && entry.src_id.is_some()) => {
+            Some(Cannot::Server)
+        }
         Op::Delete => Some(Cannot::Permanent),
         // (a recipe that copies has records of its own for what it copied)
         Op::Recipe => Some(Cannot::Recipe),
@@ -1323,7 +1327,7 @@ pub fn plan(
         };
         let mut source_gone = false;
         let checked = checked.and_then(|()| match entry.op {
-            Op::Move if server => server::old_folder(item, &was, disk).map(|()| Vec::new()),
+            Op::Move if server => server::old_folder(entry, item, &was, disk).map(|()| Vec::new()),
             Op::Move | Op::Trash => parents(&was, disk),
             Op::Copy => check_copy(entry, item, &now, &was, disk).map(|gone| {
                 source_gone = gone;

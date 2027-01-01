@@ -540,3 +540,57 @@ fn journal_undo_server_a_move_on_the_server_goes_back() {
     assert_eq!(fs::read_dir(&new).unwrap().count(), 0);
     assert_eq!(back_of(&mut e), [Back::Yes]);
 }
+
+/// The two panels were connected one after the other: still one server, so
+/// F6 is a rename there, and nothing goes through this computer.
+#[test]
+fn journal_undo_server_two_connections_to_one_server_move_by_a_rename() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    let srv = server();
+    let (old, new) = (srv.dir.join("old"), srv.dir.join("new"));
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    fs::write(old.join("a b.txt"), "12345").unwrap();
+    let was = fs::metadata(old.join("a b.txt")).unwrap().ino();
+    connect(&mut e, 0, &srv.session, &old);
+    connect(&mut e, 1, &local_session(&srv.dir), &new);
+    send(&mut e, KeyCode::F(6), &["a b.txt"]);
+    assert_eq!(fs::metadata(new.join("a b.txt")).unwrap().ino(), was);
+    let got = one(&mut e);
+    assert_eq!(got.items[0].ino, Some(was), "{got:?}");
+    let folder = fs::metadata(&old).unwrap();
+    assert_eq!(got.src_id, Some((folder.dev(), folder.ino())));
+    ask(&mut e);
+    run(&mut e);
+    assert_eq!(fs::metadata(old.join("a b.txt")).unwrap().ino(), was);
+}
+
+/// Another program put its own file in the place of the moved one before
+/// the job looked.
+#[test]
+fn journal_undo_server_a_file_put_in_the_place_of_the_moved_one_is_not_it() {
+    let mut e = env();
+    use_fake_time(&mut e.app);
+    let srv = server();
+    let (old, new) = (srv.dir.join("old"), srv.dir.join("new"));
+    fs::create_dir(&old).unwrap();
+    fs::create_dir(&new).unwrap();
+    for name in ["a", "b"] {
+        fs::write(old.join(name), "12345").unwrap();
+    }
+    // (right before the look at what landed)
+    let text = format!(
+        "case \"$*\" in *'%u %g'*/new/a) echo theirs > '{0}/t'; mv '{0}/t' '{0}/new/a';; esac\n\
+         exec /usr/bin/stat \"$@\"",
+        srv.dir.display()
+    );
+    crate::testutil::server_program(&srv.dir, "stat", &text);
+    connect(&mut e, 0, &srv.session, &old);
+    connect(&mut e, 1, &srv.session, &new);
+    send(&mut e, KeyCode::F(6), &["a", "b"]);
+    assert_eq!(read(new.join("a")), "theirs\n");
+    let got = one(&mut e);
+    let known: Vec<bool> = got.items.iter().map(|i| i.ino.is_some()).collect();
+    assert_eq!(known, [false, true], "{got:?}");
+}

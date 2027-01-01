@@ -38,7 +38,7 @@ fn journal_undo_server_compares_large_device_numbers_as_they_are_printed() {
     (item.dev, item.ino) = (Some(dev), Some(7));
     for os in [RemoteOs::Bsd, RemoteOs::Linux] {
         let at = Path::new("/srv/d");
-        let cmd = act_cmd(&os, Op::Mkdir, &item, at, at).unwrap();
+        let cmd = act_cmd(&os, &Entry::new(Op::Mkdir), &item, at, at).unwrap();
         let cmd = String::from_utf8(cmd).unwrap();
         assert!(cmd.contains(&format!("= '{dev}:7' ]")), "{cmd}");
         let line = match os {
@@ -142,6 +142,7 @@ fn journal_undo_server_which_moves_and_copies_can_be_undone() {
     assert_eq!(cannot(&e), Some(Cannot::Server));
     // a move on one server
     e.op = Op::Move;
+    e.src_id = Some((1, 3));
     assert!(!is_upload(&e));
     assert_eq!((cannot(&e), server_host(&e)), (None, Some("web1")));
     e.src = place(Some("web2"));
@@ -253,7 +254,7 @@ mod on_a_stand_in {
     fn act(srv: &Srv, e: &Entry) -> Option<i32> {
         let it = &e.items[0];
         let now = e.current(it).unwrap();
-        let cmd = act_cmd(&local_os(), e.op, it, &now, &e.original(it)).unwrap();
+        let cmd = act_cmd(&local_os(), e, it, &now, &e.original(it)).unwrap();
         srv.s.exec(&cmd).unwrap().code
     }
 
@@ -498,7 +499,7 @@ mod on_a_stand_in {
             assert_eq!(skips(&srv, &e), [Some(Why::SetIdThere)]);
             let it = &e.items[0];
             let now = e.current(it).unwrap();
-            assert_eq!(act_cmd(&local_os(), e.op, it, &now, &now), None);
+            assert_eq!(act_cmd(&local_os(), &e, it, &now, &now), None);
             assert_eq!(mode(&srv.home.join(name)), 0o700);
         }
     }
@@ -523,6 +524,12 @@ mod on_a_stand_in {
 
     // ---- a move on the server (HDIR-585, part 2)
 
+    fn id_of(p: &Path) -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(p).unwrap();
+        (m.dev(), m.ino())
+    }
+
     /// `names` of `old/` are in `new/` now, moved there.
     fn moved(srv: &Srv, names: &[&str]) -> Entry {
         let (old, new) = (srv.home.join("old"), srv.home.join("new"));
@@ -530,6 +537,7 @@ mod on_a_stand_in {
         fs::create_dir_all(&new).unwrap();
         let items = names.iter().map(|n| item(&new, n)).collect();
         let mut e = Entry::new(Op::Move);
+        e.src_id = Some(id_of(&old));
         e.src = Some(Place::new(Some("prod"), &old));
         e.dst = Some(Place::new(Some("prod"), &new));
         e.items = items;
@@ -589,12 +597,41 @@ mod on_a_stand_in {
         assert_eq!(fs::read_to_string(srv.home.join("new/f")).unwrap(), "1");
     }
 
+    /// The path of the old folder leads to another folder by now: `current`
+    /// of a deployment was switched to the next release.
+    #[test]
+    fn journal_undo_server_does_not_move_into_another_folder_of_the_old_path() {
+        let srv = server();
+        put(&srv, "new", "f", "1");
+        fs::create_dir(srv.home.join("v1")).unwrap();
+        fs::create_dir(srv.home.join("v2")).unwrap();
+        let old = srv.home.join("old");
+        std::os::unix::fs::symlink("v1", &old).unwrap();
+        let mut e = moved(&srv, &["f"]);
+        assert_eq!(skips(&srv, &e), [None], "through the link");
+        fs::remove_file(&old).unwrap();
+        std::os::unix::fs::symlink("v2", &old).unwrap();
+        assert_eq!(skips(&srv, &e), [Some(Why::OldFolder)]);
+        assert_eq!(act(&srv, &e), Some(OLD_GONE));
+        assert!(srv.home.join("new/f").exists() && !srv.home.join("v2/f").exists());
+        // a record that does not know its folder is not undone at all
+        e.src_id = None;
+        use crate::journal_undo::{Cannot, State, cannot, state};
+        assert_eq!(cannot(&e), Some(Cannot::Server));
+        assert_eq!(state(&e, true), State::Cannot);
+        let it = &e.items[0];
+        let (now, was) = (e.current(it).unwrap(), e.original(it));
+        assert_eq!(act_cmd(&local_os(), &e, it, &now, &was), None);
+    }
+
     #[test]
     fn journal_undo_server_never_moves_to_another_file_system() {
         let srv = server();
         put(&srv, "new", "f", "1");
-        let e = moved(&srv, &["f"]);
+        let mut e = moved(&srv, &["f"]);
         // a `stat` that says another device of the old folder (no mount)
+        let (dev, ino) = e.src_id.unwrap();
+        e.src_id = Some((dev + 1, ino));
         let text = "out=$(/usr/bin/stat \"$@\") || exit $?\nfor a; do last=$a; done\n\
                     case $last in */.) echo \"$out\" | awk '{ $2 = $2 + 1; print }';; \
                     *) printf '%s\\n' \"$out\";; esac";
@@ -634,8 +671,13 @@ mod on_a_stand_in {
         };
         let mut report = crate::fs_ops::OpReport::failed("cancelled");
         report.done_sources = vec![srv.home.join("old/f")];
-        crate::transfer::note_landed(&spec, &mut report, &AtomicBool::new(true));
+        let left = crate::transfer::Leaving {
+            folder: Some((1, 1)),
+            items: [(srv.home.join("old/f"), id_of(&srv.home.join("new/f")))].into(),
+        };
+        crate::transfer::note_landed(&spec, &mut report, &left, &AtomicBool::new(true));
         assert_eq!(report.tops.landed.len(), 1);
+        assert_eq!(report.tops.left, left.folder);
         // a running job can be stopped at the look; a cancelled one still
         // looks, and for less than the 5 seconds a quit waits
         use crate::transfer::look_terms;
@@ -720,7 +762,7 @@ mod on_a_stand_in {
         let e = uploaded(&srv, &["f"]);
         let it = &e.items[0];
         let (now, was) = (e.current(it).unwrap(), e.original(it));
-        let cmd = act_cmd(&local_os(), e.op, it, &now, &was).unwrap();
+        let cmd = act_cmd(&local_os(), &e, it, &now, &was).unwrap();
         let cmd = String::from_utf8(cmd).unwrap();
         assert!(
             cmd.ends_with(&format!("rm -f -- '{}'", now.display())),
